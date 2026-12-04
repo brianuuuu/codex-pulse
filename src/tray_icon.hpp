@@ -79,4 +79,27 @@ inline HICON createTrayIcon(int size, double usage, bool lightTaskbar) {
     bitmap.GetHICON(&icon);
     return icon;
 }
+inline HICON createAgyTrayIcon(int size, double usage, bool lightTaskbar) {
+    using namespace Gdiplus;
+    Bitmap bitmap(size, size, PixelFormat32bppARGB);
+    Graphics g(&bitmap);
+    g.Clear(Color(0, 0, 0, 0));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.ScaleTransform(size / 16.f, size / 16.f);
+    const Color ink = lightTaskbar ? Color(32, 32, 32) : Color(255, 255, 255);
+    Pen letter(ink, 1.8f);
+    const PointF a[] = {PointF(2.5f, 13), PointF(7, 2.5f), PointF(11.5f, 13)};
+    g.DrawLines(&letter, a, 3);
+    g.DrawLine(&letter, 4.f, 9.f, 10.f, 9.f);
+    if (usage < 0 || usage > 80) {
+        const Color status = usage < 0 ? (lightTaskbar ? Color(104, 104, 104) : Color(166, 166, 166))
+                             : usage > 90 ? (lightTaskbar ? Color(196, 43, 28) : Color(255, 69, 58))
+                                          : (lightTaskbar ? Color(157, 88, 0) : Color(255, 159, 10));
+        SolidBrush badge(status);
+        g.FillEllipse(&badge, 10.5f, 10.5f, 5.f, 5.f);
+    }
+    HICON icon = nullptr;
+    bitmap.GetHICON(&icon);
+    return icon;
+}
 } // namespace pulse

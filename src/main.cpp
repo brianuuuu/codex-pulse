@@ -1,3 +1,4 @@
+#include "agy_usage.hpp"
 #include "platform.hpp"
 #include "tray_icon.hpp"
 #include "ui_icons.hpp"
@@ -7,7 +8,29 @@ using namespace pulse;
 using namespace Gdiplus;
 namespace {
 constexpr wchar_t CLASS_NAME[] = L"CodexPulse.Window.1";
-constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2;
+constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2, MSG_AGY_READY = WM_APP + 5;
+constexpr UINT CODEX_TRAY_ID = 1, AGY_TRAY_ID = 2;
+struct TrayItem {
+    UINT id;
+    bool added = false;
+    HICON icon = nullptr;
+    int size = 0;
+    double usage = -2;
+    bool light = false;
+    std::wstring tooltip{};
+};
+TrayItem codexTray{CODEX_TRAY_ID}, agyTray{AGY_TRAY_ID};
+struct AgyState {
+    fs::path exe;
+    Quota quota;
+    std::wstring error;
+    AgyResult pending;
+    std::thread worker;
+    std::atomic<bool> cancel{false};
+    bool busy = false;
+    time_t nextRefresh = 0;
+};
+AgyState agy;
 constexpr int ID_OVERVIEW = 100, ID_ACTIVITY = 101, ID_SETTINGS = 102, ID_REFRESH = 103, ID_COPY = 104,
               ID_MORE = 105, ID_THEME = 110, ID_INTERVAL = 111, ID_ONLINE = 112, ID_TRAY = 113,
               ID_NOTIFY = 114, ID_HOME = 115, ID_AUTOSTART = 116, ID_RESET_HOME = 117, ID_STATUS = 118,
@@ -27,19 +50,14 @@ HINSTANCE instance = nullptr;
 float dpiScale = 1;
 int tab = 0, scrollY = 0, contentHeight = 0;
 Settings settings;
-bool demo = false, busy = false, trayAdded = false, closing = false;
+bool demo = false, busy = false, closing = false;
 unsigned generation = 0;
 std::thread worker;
 std::atomic<bool> stopping{false};
 std::mutex resultMutex;
 UINT taskbarCreated = 0;
 HICON windowIconLarge = nullptr, windowIconSmall = nullptr;
-int trayRenderSize = 0;
-double trayRenderUsage = -2;
-bool trayRenderLight = false;
-std::wstring trayTooltip;
 time_t countdownMinute = 0;
-HICON trayIcon = nullptr;
 ULONG_PTR gdip = 0;
 time_t nextRefresh = 0;
 int failures = 0;
@@ -215,10 +233,10 @@ std::wstring statusLabel() {
         return L"正在后台刷新…";
     return wide(snap.status);
 }
-RectF quotaBounds(size_t index, float width) {
+RectF quotaBounds(size_t index, float width, float top = QUOTA_TOP) {
     const float columnWidth = (width - 72) / 2;
     return RectF(24 + static_cast<float>(index % 2) * (columnWidth + 24),
-                 QUOTA_TOP + static_cast<float>(index / 2) * QUOTA_STEP, columnWidth, 104);
+                 top + static_cast<float>(index / 2) * QUOTA_STEP, columnWidth, 104);
 }
 void drawQuota(Graphics &g, const Window &q, const RectF &r) {
     const float x = r.X, y = r.Y, width = r.Width;
@@ -235,6 +253,22 @@ void drawQuota(Graphics &g, const Window &q, const RectF &r) {
          18, TypeSize::caption, colors.muted);
     text(g, q.reset ? duration(q.reset - std::time(nullptr)) : L"—", x, y + RESET_ROW + 18,
          width, 18, TypeSize::caption, colors.muted);
+}
+float overviewActivityTop() {
+    const auto count = snap.quota.windows.size();
+    return QUOTA_TOP + (count == 0 ? 100 : ((count + 1) / 2) * QUOTA_STEP) + 20;
+}
+float agySectionTop() {
+    return overviewActivityTop() + 94 + (snap.quota.limitReached ? 28 : 0) + 20;
+}
+std::wstring agyStatus() {
+    if (!settings.online)
+        return L"本地模式 · 已暂停 AGY 额度查询";
+    if (!agy.error.empty())
+        return agy.error + (agy.quota.usable() ? L" · 上次采样 " + timestamp(agy.quota.observed) : L"");
+    if (agy.quota.usable())
+        return L"采样 " + timestamp(agy.quota.observed);
+    return L"正在读取 AGY 额度…";
 }
 float drawOverview(Graphics &g, float w) {
     // Three peer sections on one surface: account, quota, and local activity.
@@ -256,7 +290,6 @@ float drawOverview(Graphics &g, float w) {
     section(g, L"账户额度", QUOTA_TOP - 30, w);
     text(g, L"采样 " + timestamp(snap.quota.observed), w - 194, QUOTA_TOP - 28, 170, 20, TypeSize::caption,
          colors.muted, false, StringAlignmentFar);
-    const int rows = std::max(1, static_cast<int>((snap.quota.windows.size() + 1) / 2));
     if (snap.quota.windows.empty()) {
         drawGlyph(g, Glyph::Cloud, 24, QUOTA_TOP + 12, 18, colors.muted);
         text(g, L"暂无额度数据", 52, QUOTA_TOP + 6, w - 76, 26, TypeSize::body, colors.text);
@@ -266,8 +299,7 @@ float drawOverview(Graphics &g, float w) {
         for (size_t i = 0; i < snap.quota.windows.size(); ++i)
             drawQuota(g, snap.quota.windows[i], quotaBounds(i, w));
     }
-    y = QUOTA_TOP + (snap.quota.windows.empty() ? 100 : rows * QUOTA_STEP);
-    y += 20;
+    y = overviewActivityTop();
     section(g, L"本机 Token", y, w);
     const float columnWidth = (w - 48) / 3;
     const std::array<std::pair<std::wstring, int64_t>, 3> totals{{{L"今天", snap.activity.today.total},
@@ -282,6 +314,18 @@ float drawOverview(Graphics &g, float w) {
     if (snap.quota.limitReached) {
         text(g, L"额度已达上限", 24, y, w - 48, 24, TypeSize::body, colors.warning);
         y += 28;
+    }
+    if (!agy.exe.empty()) {
+        y = agySectionTop();
+        section(g, L"AGY 额度", y, w);
+        text(g, agyStatus(), 24, y + 32, w - 48, 22, TypeSize::caption,
+             agy.error.empty() || !settings.online ? colors.muted : colors.warning);
+        y += 62;
+        if (settings.online) {
+            for (size_t i = 0; i < agy.quota.windows.size(); ++i)
+                drawQuota(g, agy.quota.windows[i], quotaBounds(i, w, y));
+            y += ((agy.quota.windows.size() + 1) / 2) * QUOTA_STEP;
+        }
     }
     return y;
 }
@@ -595,16 +639,21 @@ void updateCountdowns(time_t now) {
     if (tab != 0 || !IsWindowVisible(window) || IsIconic(window))
         return;
     auto [w, h] = sizeDip();
-    for (size_t i = 0; i < snap.quota.windows.size(); ++i) {
-        if (!snap.quota.windows[i].reset)
-            continue;
-        const auto bounds = quotaBounds(i, w);
-        float top = bounds.Y + RESET_ROW - scrollY;
-        RECT r{px(bounds.X), px(std::max(static_cast<float>(BODY_TOP), top)), px(bounds.GetRight()),
-               px(std::min(h - FOOTER, top + 36))};
-        if (r.bottom > r.top)
-            InvalidateRect(window, &r, FALSE);
-    }
+    auto update = [&](const Quota &quota, float y) {
+        for (size_t i = 0; i < quota.windows.size(); ++i) {
+            if (!quota.windows[i].reset)
+                continue;
+            const auto bounds = quotaBounds(i, w, y);
+            float top = bounds.Y + RESET_ROW - scrollY;
+            RECT r{px(bounds.X), px(std::max(static_cast<float>(BODY_TOP), top)), px(bounds.GetRight()),
+                   px(std::min(h - FOOTER, top + 36))};
+            if (r.bottom > r.top)
+                InvalidateRect(window, &r, FALSE);
+        }
+    };
+    update(snap.quota, QUOTA_TOP);
+    if (settings.online && !agy.exe.empty())
+        update(agy.quota, agySectionTop() + 62);
 }
 void paint() {
     PAINTSTRUCT ps;
@@ -823,77 +872,122 @@ void updateWindowIcons() {
         windowIconLarge = large;
     }
 }
-void updateTray() {
-    if (closing)
-        return;
-    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    const UINT dpi = taskbar ? GetDpiForWindow(taskbar) : GetDpiForSystem();
-    const int iconSize = std::clamp(GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : 96), 16, 64);
-    double used = -1;
-    const Window *limitingWindow = nullptr;
-    for (const auto &q : snap.quota.windows)
-        if (q.valid() && q.used > used) {
-            used = q.used;
-            limitingWindow = &q;
+void removeTrayItem(TrayItem &item) {
+    if (item.added) {
+        NOTIFYICONDATAW n{};
+        n.cbSize = sizeof n;
+        n.hWnd = window;
+        n.uID = item.id;
+        Shell_NotifyIconW(NIM_DELETE, &n);
+        item.added = false;
+    }
+    if (item.icon) {
+        DestroyIcon(item.icon);
+        item.icon = nullptr;
+    }
+}
+void updateTrayItem(TrayItem &item, int iconSize, bool lightTaskbar, const Quota &quota) {
+    const bool isAgy = item.id == AGY_TRAY_ID;
+    const Window *limiting = nullptr;
+    for (const auto &q : quota.windows)
+        if (q.valid() && (!limiting || q.used > limiting->used))
+            limiting = &q;
+    double usage = limiting ? limiting->used : -1;
+    std::wstring tip = usage < 0 ? L"剩余额度：暂无数据" : L"剩余额度：" + percent(100 - usage, 1);
+    tip += L"\n下次重置：" + (limiting && limiting->reset ? timestamp(limiting->reset) : L"未提供");
+    if (isAgy) {
+        tip = L"AGY · " + tip;
+        if (!settings.online || !agy.error.empty()) {
+            usage = -1;
+            tip = L"AGY · " + agyStatus();
+            if (settings.online && limiting)
+                tip += L"\n上次剩余：" + percent(100 - limiting->used, 1) +
+                       (limiting->reset ? L" · 重置：" + timestamp(limiting->reset) : L"");
         }
-    const double usage = used;
-    const bool lightTaskbar = taskbarUsesLightTheme();
-    const bool iconChanged = !trayIcon || iconSize != trayRenderSize || usage != trayRenderUsage ||
-                             lightTaskbar != trayRenderLight;
-    HICON next = iconChanged ? createTrayIcon(iconSize, usage, lightTaskbar) : trayIcon;
+    }
+    tip.resize(std::min<size_t>(tip.size(), 127));
+    const bool iconChanged = !item.icon || iconSize != item.size || usage != item.usage ||
+                             lightTaskbar != item.light;
+    HICON next = item.icon;
+    if (iconChanged)
+        next = isAgy ? createAgyTrayIcon(iconSize, usage, lightTaskbar)
+                     : createTrayIcon(iconSize, usage, lightTaskbar);
     if (!next)
         return;
     NOTIFYICONDATAW n{};
     n.cbSize = sizeof n;
     n.hWnd = window;
-    n.uID = 1;
+    n.uID = item.id;
     n.uCallbackMessage = MSG_TRAY;
     n.hIcon = next;
-    std::wstring tip = used < 0 ? L"剩余额度：暂无数据" : L"剩余额度：" + percent(100 - used, 1);
-    tip += L"\n下次重置：" + (limitingWindow && limitingWindow->reset
-                                   ? timestamp(limitingWindow->reset)
-                                   : L"未提供");
-    tip.resize(std::min<size_t>(tip.size(), 127));
     wcsncpy_s(n.szTip, tip.c_str(), _TRUNCATE);
-    const bool adding = !trayAdded;
-    n.uFlags = adding ? (NIF_MESSAGE | NIF_ICON | NIF_TIP)
-                      : ((iconChanged ? NIF_ICON : 0) | (tip != trayTooltip ? NIF_TIP : 0));
-    if (n.uFlags & NIF_TIP)
-        n.uFlags |= NIF_SHOWTIP;
-    bool ok = trayAdded;
-    bool added = adding;
-    if (n.uFlags)
-        ok = Shell_NotifyIconW(adding ? NIM_ADD : NIM_MODIFY, &n) != FALSE;
-    if (!ok && !adding) {
-        n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        ok = Shell_NotifyIconW(NIM_ADD, &n) != FALSE;
-        added = ok;
+    constexpr UINT allFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    bool added = !item.added;
+    if (added)
+        n.uFlags = allFlags;
+    else
+        n.uFlags = (iconChanged ? NIF_ICON : 0) | (tip != item.tooltip ? NIF_TIP | NIF_SHOWTIP : 0);
+    if (n.uFlags) {
+        item.added = Shell_NotifyIconW(added ? NIM_ADD : NIM_MODIFY, &n) != FALSE;
+        if (!item.added && !added) {
+            n.uFlags = allFlags;
+            item.added = Shell_NotifyIconW(NIM_ADD, &n) != FALSE;
+            added = item.added;
+        }
     }
-    trayAdded = ok;
-    if (ok) {
+    if (item.added) {
         if (added) {
             n.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &n);
         }
         if (iconChanged) {
-            if (trayIcon)
-                DestroyIcon(trayIcon);
-            trayIcon = next;
-            trayRenderSize = iconSize;
-            trayRenderUsage = usage;
-            trayRenderLight = lightTaskbar;
+            if (item.icon)
+                DestroyIcon(item.icon);
+            item.icon = next;
+            item.size = iconSize;
+            item.usage = usage;
+            item.light = lightTaskbar;
         }
-        trayTooltip = std::move(tip);
+        item.tooltip = std::move(tip);
     } else if (iconChanged)
         DestroyIcon(next);
 }
+bool codexAvailable() {
+    if (demo || snap.activity.files || !snap.identity.empty())
+        return true;
+    std::error_code error;
+    const auto home = settings.home.empty() ? defaultHome() : fs::path(settings.home);
+    return fs::is_regular_file(home / L"auth.json", error) ||
+           fs::is_directory(home / L"sessions", error) ||
+           fs::is_directory(home / L"archived_sessions", error) ||
+           !findOnPath(L"codex.exe").empty() || !findOnPath(L"codex.cmd").empty();
+}
+void updateTray() {
+    if (closing)
+        return;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const UINT dpi = taskbar ? GetDpiForWindow(taskbar) : GetDpiForSystem();
+    const int size = std::clamp(GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : 96), 16, 64);
+    const bool light = taskbarUsesLightTheme();
+    if (agy.exe.empty() || codexAvailable())
+        updateTrayItem(codexTray, size, light, snap.quota);
+    else
+        removeTrayItem(codexTray);
+    if (!agy.exe.empty())
+        updateTrayItem(agyTray, size, light, agy.quota);
+    else
+        removeTrayItem(agyTray);
+}
+bool anyTrayAdded() {
+    return codexTray.added || agyTray.added;
+}
 void balloon(const wchar_t *title, const std::wstring &body) {
-    if (!trayAdded)
+    if (!codexTray.added)
         return;
     NOTIFYICONDATAW n{};
     n.cbSize = sizeof n;
     n.hWnd = window;
-    n.uID = 1;
+    n.uID = CODEX_TRAY_ID;
     n.uFlags = NIF_INFO;
     wcsncpy_s(n.szInfoTitle, title, _TRUNCATE);
     wcsncpy_s(n.szInfo, body.c_str(), _TRUNCATE);
@@ -901,7 +995,7 @@ void balloon(const wchar_t *title, const std::wstring &body) {
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 void hideWindow() {
-    if (!trayAdded) {
+    if (!anyTrayAdded()) {
         ShowWindow(window, SW_MINIMIZE);
         return;
     }
@@ -952,7 +1046,39 @@ Snapshot demoSnapshot() {
     }
     return s;
 }
-void refresh() {
+void refreshAgy() {
+    if (demo || closing || agy.busy)
+        return;
+    if (agy.worker.joinable())
+        agy.worker.join();
+    auto exe = findAgy();
+    if (exe != agy.exe) {
+        agy.exe = std::move(exe);
+        agy.quota = {};
+        agy.error.clear();
+        invalidateBody();
+    }
+    agy.nextRefresh = std::time(nullptr) + settings.interval;
+    if (agy.exe.empty() || !settings.online) {
+        updateTray();
+        return;
+    }
+    agy.cancel = false;
+    agy.busy = true;
+    agy.worker = std::thread([exe = agy.exe, target = window] {
+        try {
+            agy.pending = fetchAgyUsage(exe, agy.cancel);
+        } catch (...) {
+            agy.pending = {{}, L"无法读取 AGY 额度"};
+        }
+        if (!stopping.load())
+            PostMessageW(target, MSG_AGY_READY, 0, 0);
+    });
+    updateTray();
+}
+void refresh(bool includeAgy = true) {
+    if (includeAgy)
+        refreshAgy();
     if (busy || closing)
         return;
     if (demo) {
@@ -1056,6 +1182,13 @@ std::wstring report() {
     for (const auto &q : snap.quota.windows)
         out << windowName(q) << L"：已用 " << percent(q.used) << L"，剩余 "
             << percent(q.valid() ? 100 - q.used : -1) << L"，重置 " << timestamp(q.reset) << L"\r\n";
+    if (!agy.exe.empty()) {
+        out << L"\r\nAGY 额度 · " << agyStatus() << L"\r\n";
+        if (settings.online)
+            for (const auto &q : agy.quota.windows)
+                out << windowName(q) << L"：剩余 " << percent(100 - q.used, 1) << L"，重置 "
+                    << timestamp(q.reset) << L"\r\n";
+    }
     out << L"\r\n本机 Token（当前目录，按本地日历日）\r\n今日总计：" << count(snap.activity.today.total)
         << L"\r\n输入：" << count(snap.activity.today.input) << L"，其中缓存："
         << count(snap.activity.today.cached) << L"\r\n输出：" << count(snap.activity.today.output)
@@ -1139,13 +1272,24 @@ void initializeAutostart() {
         MessageBoxW(window, L"无法启用开机启动。可在设置中重新开启。", L"Codex Pulse", MB_ICONWARNING);
 }
 
-void menu(bool tray) {
+void openAgyOverview() {
+    tab = 0;
+    scrollY = 0;
+    updateControlText();
+    showWindow();
+    UpdateWindow(window);
+    scrollY = static_cast<int>(agySectionTop()) - BODY_TOP;
+    layout();
+    InvalidateRect(window, nullptr, FALSE);
+}
+void menu(bool agyMenu) {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, 1, L"打开用量窗口");
-    AppendMenuW(m, MF_STRING | (busy ? MF_GRAYED : 0), 2, L"立即刷新");
+    AppendMenuW(m, MF_STRING, 1, agyMenu ? L"打开 AGY 额度" : L"打开用量窗口");
+    AppendMenuW(m, MF_STRING | ((agyMenu ? agy.busy : busy) ? MF_GRAYED : 0), 2, L"立即刷新");
     AppendMenuW(m, MF_STRING, 3, L"复制用量报告");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 4, L"打开 Codex 用量网页");
+    if (!agyMenu)
+        AppendMenuW(m, MF_STRING, 4, L"打开 Codex 用量网页");
     AppendMenuW(m, MF_STRING, 5, L"设置");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 6, L"退出 Codex Pulse");
@@ -1157,10 +1301,16 @@ void menu(bool tray) {
     PostMessageW(window, WM_NULL, 0, 0);
     switch (result) {
     case 1:
-        showWindow();
+        if (agyMenu)
+            openAgyOverview();
+        else
+            showWindow();
         break;
     case 2:
-        refresh();
+        if (agyMenu)
+            refreshAgy();
+        else
+            refresh();
         break;
     case 3:
         copyReport();
@@ -1179,7 +1329,6 @@ void menu(bool tray) {
         DestroyWindow(window);
         break;
     }
-    (void)tray;
 }
 void command(int id) {
     if (id == ID_MINIMIZE || id == ID_MAXIMIZE || id == ID_CLOSE) {
@@ -1231,8 +1380,7 @@ void command(int id) {
     }
     if (id == ID_ABOUT) {
         MessageBoxW(window,
-                    L"Codex Pulse 1.0.12\n\n只读本机登录与用量，仅向 chatgpt.com "
-                    L"查询额度。\n无遥测，不上传会话内容。\n\n账户额度与本机 Token "
+                    L"Codex Pulse 1.0.12\n\nCodex 额度由 chatgpt.com 提供，AGY 额度由本机 agy 命令提供。\n无遥测，不上传会话内容。\n\n账户额度与本机 Token "
                     L"统计口径不同。\n缓存输入已包含在输入中，推理输出已包含在输出中。\n独立工具，与 OpenAI "
                     L"无隶属关系。",
                     L"关于", MB_OK | MB_ICONINFORMATION);
@@ -1259,11 +1407,15 @@ void command(int id) {
                 settings.interval = choices[(i + 1) % 4];
                 break;
             }
-        nextRefresh = std::time(nullptr) + settings.interval;
+        agy.nextRefresh = nextRefresh = std::time(nullptr) + settings.interval;
         break;
     }
     case ID_ONLINE:
         settings.online = !settings.online;
+        if (!settings.online)
+            agy.cancel = true;
+        agy.nextRefresh = 0;
+        updateTray();
         ++generation;
         snap = Snapshot{};
         refresh();
@@ -1297,7 +1449,7 @@ void command(int id) {
 }
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == taskbarCreated && taskbarCreated) {
-        trayAdded = false;
+        codexTray.added = agyTray.added = false;
         updateTray();
         return 0;
     }
@@ -1521,12 +1673,32 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case MSG_TRAY: {
         UINT event = LOWORD(lp);
-        if (event == WM_LBUTTONDBLCLK || event == NIN_SELECT || event == NIN_KEYSELECT)
-            showWindow();
-        else if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
-            menu(true);
+        const bool isAgy = HIWORD(lp) == AGY_TRAY_ID || (wp == AGY_TRAY_ID && HIWORD(lp) == 0);
+        if (event == WM_LBUTTONDBLCLK || event == NIN_SELECT || event == NIN_KEYSELECT ||
+            (isAgy && event == WM_LBUTTONUP)) {
+            if (isAgy)
+                openAgyOverview();
+            else
+                showWindow();
+        } else if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
+            menu(isAgy);
         return 0;
     }
+    case MSG_AGY_READY:
+        if (agy.worker.joinable())
+            agy.worker.join();
+        agy.busy = false;
+        if (!agy.cancel.load() && settings.online) {
+            if (agy.pending.quota.usable())
+                agy.quota = std::move(agy.pending.quota);
+            agy.error = std::move(agy.pending.error);
+            const int backoff = agy.error == L"请先在 AGY 中登录" ? 900 : 300;
+            agy.nextRefresh = std::time(nullptr) +
+                              (agy.error.empty() ? settings.interval : std::max(settings.interval, backoff));
+        }
+        updateTray();
+        invalidateBody();
+        return 0;
     case MSG_READY: {
         busy = false;
         if (worker.joinable())
@@ -1576,14 +1748,17 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(controls[ID_COPY], nullptr, FALSE);
             KillTimer(h, 2);
         } else {
-            if (!busy && std::time(nullptr) >= nextRefresh)
-                refresh();
+            const auto now = std::time(nullptr);
+            if (!busy && now >= nextRefresh)
+                refresh(false);
+            if (!agy.busy && now >= agy.nextRefresh)
+                refreshAgy();
             updateCountdowns(std::time(nullptr));
         }
         return 0;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC)
-            nextRefresh = std::time(nullptr) + 2;
+            agy.nextRefresh = nextRefresh = std::time(nullptr) + 2;
         return TRUE;
     case WM_CLOSE:
         hideWindow();
@@ -1599,11 +1774,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         stopping = true;
         KillTimer(h, 1);
         KillTimer(h, 2);
-        NOTIFYICONDATAW n{};
-        n.cbSize = sizeof n;
-        n.hWnd = h;
-        n.uID = 1;
-        Shell_NotifyIconW(NIM_DELETE, &n);
+        agy.cancel = true;
+        removeTrayItem(codexTray);
+        removeTrayItem(agyTray);
         if (tooltip) {
             DestroyWindow(tooltip);
             tooltip = nullptr;
@@ -1675,8 +1848,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     int corner = 2;
     DwmSetWindowAttribute(window, 33, &corner, sizeof corner);
     updateWindowIcons();
+    if (!demo)
+        agy.exe = findAgy();
     updateTray();
-    if (!startTray || !trayAdded) {
+    if (!startTray || !anyTrayAdded()) {
         ShowWindow(window, SW_SHOW);
         UpdateWindow(window);
     }
@@ -1721,8 +1896,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     stopping = true;
     if (worker.joinable())
         worker.join();
-    if (trayIcon)
-        DestroyIcon(trayIcon);
+    agy.cancel = true;
+    if (agy.worker.joinable())
+        agy.worker.join();
     if (windowIconSmall)
         DestroyIcon(windowIconSmall);
     if (windowIconLarge)

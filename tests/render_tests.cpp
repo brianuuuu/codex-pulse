@@ -365,9 +365,63 @@ int main() {
     check(!IsZoomed(window), "double-click title restores");
     snap.quota.windows[1].used = 62.4;
     updateTray();
-    check(std::abs(trayRenderUsage - 62.4) < .0001, "tray does not ceil fractional usage before drawing");
-    check(trayTooltip == L"剩余额度：37.6%\n下次重置：" + timestamp(snap.quota.windows[1].reset),
+    check(std::abs(codexTray.usage - 62.4) < .0001, "tray does not ceil fractional usage before drawing");
+    check(codexTray.tooltip == L"剩余额度：37.6%\n下次重置：" + timestamp(snap.quota.windows[1].reset),
           "tray tooltip only shows remaining quota and its reset time");
+    check(codexTray.added && !agyTray.added, "Codex alone uses one tray item");
+    agy.exe = L"agy.exe";
+    agy.quota = parseAgyUsage(R"({
+        "command":{"data":{"groups":[{"display_name":"Gemini Models","buckets":[
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.126,
+             "reset_time":"2026-12-04T16:30:00.000Z"},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0},
+            {"id":"disabled","disabled":true,"remaining_fraction":0},
+            {"id":"missing","window":"5h"},
+            {"id":"invalid","remaining_fraction":1.2}
+        ]}]}}
+    })");
+    check(agy.quota.windows.size() == 2, "AGY skips disabled, missing and invalid quota fractions");
+    check(agy.quota.windows[0].used == 87.4 &&
+              agy.quota.windows[0].reset == isoTime("2026-12-04T16:30:00Z") &&
+              agy.quota.windows[1].used == 100 && agy.quota.windows[1].reset == 0,
+          "AGY converts fractions to used percent and recognizes zero remaining");
+    check(!parseAgyUsage(R"({"command":{"data":{"groups":[]}}})").usable(),
+          "empty AGY output is unavailable");
+    updateTray();
+    check(codexTray.added && agyTray.added && codexTray.icon != agyTray.icon,
+          "Codex and AGY register separate tray icons");
+    check(agyTray.tooltip.find(L"0.0%") != std::wstring::npos && codexTray.usage == 62.4,
+          "each icon uses its own provider's quota");
+    command(ID_SETTINGS);
+    SendMessageW(window, MSG_TRAY, 0, MAKELPARAM(NIN_SELECT, AGY_TRAY_ID));
+    check(tab == 0 && scrollY > 0 && IsWindowVisible(window), "AGY tray action opens its overview section");
+    agy.error = L"AGY 额度查询超时";
+    updateTray();
+    check(agyTray.added && agyTray.usage == -1 && agy.quota.usable() &&
+              agyTray.tooltip.find(L"上次剩余") != std::wstring::npos && codexTray.usage == 62.4,
+          "AGY failures retain the icon and last successful quota without affecting Codex");
+    removeTrayItem(codexTray);
+    removeTrayItem(agyTray);
+    SendMessageW(window, taskbarCreated, 0, 0);
+    check(codexTray.added && agyTray.added, "tray recreation restores both providers");
+    const auto savedPath = env(L"PATH");
+    const auto savedHome = settings.home;
+    const auto savedSnap = snap;
+    SetEnvironmentVariableW(L"PATH", L"");
+    settings.home = L"?";
+    demo = false;
+    snap = {};
+    updateTray();
+    check(!codexTray.added && agyTray.added, "AGY alone uses one tray item");
+    SetEnvironmentVariableW(L"PATH", savedPath.c_str());
+    settings.home = savedHome;
+    snap = savedSnap;
+    demo = true;
+    agy.exe.clear();
+    agy.quota = {};
+    agy.error.clear();
+    updateTray();
+    check(codexTray.added && !agyTray.added, "removing AGY leaves the Codex tray item");
     // Redirect HKCU to a disposable key; never change the user's actual theme.
     {
         const std::wstring sandboxPath = L"Software\\CodexPulseTests\\tray-" +
@@ -392,21 +446,21 @@ int main() {
             setTheme(L"AppsUseLightTheme", lightTaskbar ? 0 : 1);
             settings.theme = lightTaskbar ? 2 : 1;
             check(taskbarUsesLightTheme() == lightTaskbar, "taskbar theme is independent of app mode");
-            const HICON before = trayIcon;
-            const bool wasLight = trayRenderLight;
+            const HICON before = codexTray.icon;
+            const bool wasLight = codexTray.light;
             ShowWindow(window, SW_HIDE);
             SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
-            check(trayAdded && trayRenderLight == lightTaskbar, "hidden tray updates on theme change");
+            check(codexTray.added && codexTray.light == lightTaskbar, "hidden tray updates on theme change");
             if (wasLight != lightTaskbar)
-                check(trayIcon != before, "theme changes invalidate the cached icon at unchanged usage");
-            const HICON current = trayIcon;
+                check(codexTray.icon != before, "theme changes invalidate the cached icon at unchanged usage");
+            const HICON current = codexTray.icon;
             SendMessageW(window, WM_THEMECHANGED, 0, 0);
-            check(trayIcon == current, "unchanged theme reuses the cached icon");
+            check(codexTray.icon == current, "unchanged theme reuses the cached icon");
         }
         // The alternate theme notification must also redraw, without a usage refresh.
         setTheme(L"SystemUsesLightTheme", 0);
         SendMessageW(window, WM_THEMECHANGED, 0, 0);
-        check(trayAdded && !trayRenderLight, "WM_THEMECHANGED refreshes the taskbar palette");
+        check(codexTray.added && !codexTray.light, "WM_THEMECHANGED refreshes the taskbar palette");
         RegCloseKey(personalize);
         check(RegOverridePredefKey(HKEY_CURRENT_USER, nullptr) == ERROR_SUCCESS, "restore real HKCU");
         RegCloseKey(sandbox);
