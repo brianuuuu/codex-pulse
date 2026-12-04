@@ -1,6 +1,6 @@
-# Codex Pulse 1.0.12
+# Codex Pulse 1.0.13
 
-1.0.12 将托盘悬停提示精简为「剩余额度」和「下次重置」两行，显示剩余最少额度的百分比及对应重置时间。更新前，请从托盘菜单完全退出旧进程，再替换 EXE；设置保留。详见 `CHANGELOG.md`。
+1.0.13 接入 AGY CLI 额度。Codex 和 AGY 同时可用时，Windows 系统托盘分别显示两个图标。更新时请先从托盘菜单退出旧进程，再替换 EXE。详见 `CHANGELOG.md`。
 
 一个轻量、原生、中文界面的 Windows Codex 用量工具。**只需要 `CodexPulse.exe` 即可运行**，无需安装 Python、Node.js、.NET、Java、WebView2 或 VC++ Redistributable。
 
@@ -8,11 +8,11 @@
 
 ## 下载
 
-前往 [GitHub Releases](https://github.com/brianuuuu/codex-pulse/releases/latest)，下载 **CodexPulse-v1.0.12-windows-x64.zip**，解压后双击 `CodexPulse.exe`。Release 附带 SHA-256 校验文件；GitHub 自动生成的 Source code 下载项只包含源码。
+前往 [GitHub Releases](https://github.com/brianuuuu/codex-pulse/releases/latest)，下载 **CodexPulse-v1.0.13-windows-x64.zip**，解压后双击 `CodexPulse.exe`。Release 附带 SHA-256 校验文件；GitHub 自动生成的 Source code 下载项只包含源码。
 
 ## 源码仓库
 
-当前仓库对应 **1.0.12**，包含简化后的平面布局、融合标题栏、细边框竖向托盘进度条、浅色任务栏适配和默认自启动功能。可执行文件在 Release 中发布，构建缓存不提交到 Git。
+当前仓库对应 **1.0.13**，包含简化后的平面布局、融合标题栏、细边框竖向托盘进度条、浅色任务栏适配和默认自启动功能。可执行文件在 Release 中发布，构建缓存不提交到 Git。
 
 在 Windows 上克隆到你的开发目录：
 

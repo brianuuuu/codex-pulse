@@ -466,7 +466,7 @@ std::wstring controlTip(int id) {
         return statusLabel() + L"\n" + sourceLabel() + L"\n" + timestamp(snap.quota.observed) +
                L"\n点击查看详情";
     if (id == ID_ABOUT)
-        return L"关于与说明 · 1.0.12";
+        return L"关于与说明 · 1.0.13";
     wchar_t label[256]{};
     auto it = controls.find(id);
     if (it != controls.end())
@@ -1175,7 +1175,7 @@ void refresh(bool includeAgy = true) {
 }
 std::wstring report() {
     std::wostringstream out;
-    out << L"Codex Pulse 1.0.12\r\n"
+    out << L"Codex Pulse 1.0.13\r\n"
         << (demo ? L"演示数据\r\n" : L"") << sourceLabel() << L"\r\n"
         << L"状态：" << wide(snap.status) << L"\r\n"
         << L"额度采样：" << timestamp(snap.quota.observed) << L"\r\n";
@@ -1380,7 +1380,7 @@ void command(int id) {
     }
     if (id == ID_ABOUT) {
         MessageBoxW(window,
-                    L"Codex Pulse 1.0.12\n\nCodex 额度由 chatgpt.com 提供，AGY 额度由本机 agy 命令提供。\n无遥测，不上传会话内容。\n\n账户额度与本机 Token "
+                    L"Codex Pulse 1.0.13\n\nCodex 额度由 chatgpt.com 提供，AGY 额度由本机 agy 命令提供。\n无遥测，不上传会话内容。\n\n账户额度与本机 Token "
                     L"统计口径不同。\n缓存输入已包含在输入中，推理输出已包含在输出中。\n独立工具，与 OpenAI "
                     L"无隶属关系。",
                     L"关于", MB_OK | MB_ICONINFORMATION);
