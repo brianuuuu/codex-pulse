@@ -889,9 +889,17 @@ void removeTrayItem(TrayItem &item) {
 void updateTrayItem(TrayItem &item, int iconSize, bool lightTaskbar, const Quota &quota) {
     const bool isAgy = item.id == AGY_TRAY_ID;
     const Window *limiting = nullptr;
-    for (const auto &q : quota.windows)
-        if (q.valid() && (!limiting || q.used > limiting->used))
+    const Window *fiveHour = nullptr;
+    for (const auto &q : quota.windows) {
+        if (!q.valid())
+            continue;
+        if (!limiting || q.used > limiting->used)
             limiting = &q;
+        if (q.seconds == FIVE_HOUR_WINDOW_SECONDS && (!fiveHour || q.used > fiveHour->used))
+            fiveHour = &q;
+    }
+    if (fiveHour)
+        limiting = fiveHour;
     double usage = limiting ? limiting->used : -1;
     std::wstring tip = usage < 0 ? L"剩余额度：暂无数据" : L"剩余额度：" + percent(100 - usage, 1);
     tip += L"\n下次重置：" + (limiting && limiting->reset ? timestamp(limiting->reset) : L"未提供");

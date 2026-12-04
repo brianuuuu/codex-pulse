@@ -29,6 +29,8 @@ inline Quota parseAgyUsage(const std::string &output) {
             win.name = !groupName.empty() && !period.empty() ? groupName + " · " + period : std::move(label);
             if (win.name.empty() || (!id.empty() && !seen.insert(id).second))
                 continue;
+            if (period == "5h" || (period.empty() && id.size() >= 3 && id.compare(id.size() - 3, 3, "-5h") == 0))
+                win.seconds = FIVE_HOUR_WINDOW_SECONDS;
             win.used = std::round((1 - remaining) * 10000) / 100;
             win.reset = isoTime(str(bucket, "reset_time", str(bucket, "resetTime")));
             quota.windows.push_back(std::move(win));

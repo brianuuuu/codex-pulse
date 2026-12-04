@@ -12,8 +12,18 @@ inline bool taskbarUsesLightTheme() {
            value != 0;
 }
 
-// Native-size vertical progress track. Bottom-up fill represents the least
-// remaining quota. Three vertical dots distinguish unknown from empty.
+inline Gdiplus::Color trayQuotaColor(double usage, bool lightTaskbar) {
+    using Gdiplus::Color;
+    // The darker variants remain legible against a light taskbar.
+    if (std::isfinite(usage) && usage > 90)
+        return lightTaskbar ? Color(196, 43, 28) : Color(255, 69, 58);
+    if (std::isfinite(usage) && usage > 80)
+        return lightTaskbar ? Color(157, 88, 0) : Color(255, 159, 10);
+    return lightTaskbar ? Color(32, 32, 32) : Color(255, 255, 255);
+}
+
+// Native-size vertical progress track. Bottom-up fill represents the selected
+// quota. Three vertical dots distinguish unknown from empty.
 inline void drawTrayIcon(Gdiplus::Graphics &g, int size, double usage, bool lightTaskbar) {
     using namespace Gdiplus;
     g.Clear(Color(0, 0, 0, 0));
@@ -44,10 +54,7 @@ inline void drawTrayIcon(Gdiplus::Graphics &g, int size, double usage, bool ligh
     roundedPath(track, RectF(margin + stroke, stroke, size - 2 * (margin + stroke), size - 2 * stroke),
                 static_cast<float>(std::max(0, radius - stroke)));
     const bool available = std::isfinite(usage) && usage >= 0;
-    // Darker warning colors keep the thin outline legible on a light taskbar.
-    const Color tone = available && usage > 90   ? (lightTaskbar ? Color(196, 43, 28) : Color(255, 69, 58))
-                       : available && usage > 80 ? (lightTaskbar ? Color(157, 88, 0) : Color(255, 159, 10))
-                                                : (lightTaskbar ? Color(32, 32, 32) : Color(255, 255, 255));
+    const Color tone = trayQuotaColor(usage, lightTaskbar);
     SolidBrush ink(tone);
     g.FillPath(&ink, &track);
     const int inset = stroke + std::max(1, static_cast<int>(std::lround(scale * .5f)));
@@ -79,25 +86,39 @@ inline HICON createTrayIcon(int size, double usage, bool lightTaskbar) {
     bitmap.GetHICON(&icon);
     return icon;
 }
-inline HICON createAgyTrayIcon(int size, double usage, bool lightTaskbar) {
+inline void drawAgyTrayIcon(Gdiplus::Graphics &g, int size, double usage, bool lightTaskbar) {
     using namespace Gdiplus;
-    Bitmap bitmap(size, size, PixelFormat32bppARGB);
-    Graphics g(&bitmap);
     g.Clear(Color(0, 0, 0, 0));
     g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.ScaleTransform(size / 16.f, size / 16.f);
-    const Color ink = lightTaskbar ? Color(32, 32, 32) : Color(255, 255, 255);
-    Pen letter(ink, 1.8f);
-    const PointF a[] = {PointF(2.5f, 13), PointF(7, 2.5f), PointF(11.5f, 13)};
-    g.DrawLines(&letter, a, 3);
-    g.DrawLine(&letter, 4.f, 9.f, 10.f, 9.f);
-    if (usage < 0 || usage > 80) {
-        const Color status = usage < 0 ? (lightTaskbar ? Color(104, 104, 104) : Color(166, 166, 166))
-                             : usage > 90 ? (lightTaskbar ? Color(196, 43, 28) : Color(255, 69, 58))
-                                          : (lightTaskbar ? Color(157, 88, 0) : Color(255, 159, 10));
-        SolidBrush badge(status);
-        g.FillEllipse(&badge, 10.5f, 10.5f, 5.f, 5.f);
+    const float scale = size / 16.f;
+    const RectF bounds(2.5f * scale, 2.5f * scale, 11.f * scale, 11.f * scale);
+    const float stroke = 2.5f * scale;
+    const auto tone = trayQuotaColor(usage, lightTaskbar);
+    const bool available = std::isfinite(usage) && usage >= 0;
+    const double remaining = available ? 100 - std::clamp(usage, 0.0, 100.0) : 0;
+    if (remaining < 100) {
+        // Retain the circular silhouette at zero remaining; dots in the
+        // center distinguish unavailable data from an exhausted quota.
+        const auto trackTone = remaining == 0 && available ? tone : trayQuotaColor(-1, lightTaskbar);
+        Pen track(Color(remaining == 0 && available ? 200 : 112,
+                        trackTone.GetR(), trackTone.GetG(), trackTone.GetB()), stroke);
+        g.DrawEllipse(&track, bounds);
     }
+    Pen progress(tone, stroke);
+    if (remaining == 100)
+        g.DrawEllipse(&progress, bounds);
+    else if (remaining > 0)
+        g.DrawArc(&progress, bounds, -90.f, static_cast<float>(remaining * 3.6));
+    else if (!available) {
+        SolidBrush dots(tone);
+        for (float x : {4.75f, 7.25f, 9.75f})
+            g.FillEllipse(&dots, x * scale, 7.25f * scale, 1.5f * scale, 1.5f * scale);
+    }
+}
+inline HICON createAgyTrayIcon(int size, double usage, bool lightTaskbar) {
+    Gdiplus::Bitmap bitmap(size, size, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bitmap);
+    drawAgyTrayIcon(g, size, usage, lightTaskbar);
     HICON icon = nullptr;
     bitmap.GetHICON(&icon);
     return icon;

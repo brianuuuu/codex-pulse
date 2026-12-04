@@ -460,7 +460,7 @@ inline std::wstring duration(int64_t s) {
 }
 inline std::wstring windowName(const Window &w) {
     if (w.name == "主要额度" || w.name == "周期额度") {
-        if (w.seconds == 18000)
+        if (w.seconds == FIVE_HOUR_WINDOW_SECONDS)
             return L"5 小时额度";
         if (w.seconds == 604800)
             return L"每周额度";

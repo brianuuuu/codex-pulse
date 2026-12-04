@@ -104,6 +104,7 @@ inline time_t isoTime(const std::string &s) {
     }
     return t;
 }
+constexpr int64_t FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
 struct Window {
     std::string name;
     double used = -1;

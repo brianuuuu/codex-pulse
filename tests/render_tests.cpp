@@ -146,6 +146,30 @@ int main() {
             }
         }
     }
+    for (bool lightTaskbar : {false, true}) {
+        for (int size : {16, 20, 24, 32, 48, 64}) {
+            auto sampleRing = [&](double used, float x, float y) {
+                Bitmap bitmap(size, size, PixelFormat32bppARGB);
+                {
+                    Graphics g(&bitmap);
+                    drawAgyTrayIcon(g, size, used, lightTaskbar);
+                }
+                Color color;
+                bitmap.GetPixel(static_cast<int>(x * size / 16), static_cast<int>(y * size / 16), &color);
+                return color;
+            };
+            check(sampleRing(0, 3, 8).GetA() > 240 && sampleRing(0, 13, 8).GetA() > 240 &&
+                      sampleRing(0, 8, 8).GetA() == 0,
+                  "AGY full quota is a hollow ring");
+            check(sampleRing(75, 12, 4).GetA() > 240 && sampleRing(75, 4, 4).GetA() < 160 &&
+                      sampleRing(75, 4, 4).GetA() > 0,
+                  "AGY quarter quota fills only the clockwise upper-right arc");
+            const auto emptyRing = sampleRing(100, 13, 8);
+            check(emptyRing.GetA() > 150 && emptyRing.GetR() > emptyRing.GetG() &&
+                      sampleRing(100, 8, 8).GetA() == 0 && sampleRing(-1, 8, 8).GetA() > 0,
+                  "AGY empty quota is a red outline and unavailable quota has center dots");
+        }
+    }
     // Exercise the minute-only refresh policy without waiting for real wall-clock boundaries.
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSW cls{};
@@ -363,11 +387,18 @@ int main() {
     check(IsZoomed(window), "double-click title maximizes");
     SendMessageW(window, WM_NCLBUTTONDBLCLK, HTCAPTION, 0);
     check(!IsZoomed(window), "double-click title restores");
-    snap.quota.windows[1].used = 62.4;
+    snap.quota.windows[0].used = 62.4;
+    snap.quota.windows[1].used = 95;
     updateTray();
-    check(std::abs(codexTray.usage - 62.4) < .0001, "tray does not ceil fractional usage before drawing");
-    check(codexTray.tooltip == L"剩余额度：37.6%\n下次重置：" + timestamp(snap.quota.windows[1].reset),
-          "tray tooltip only shows remaining quota and its reset time");
+    check(std::abs(codexTray.usage - 62.4) < .0001, "Codex prefers 5h even when weekly remaining quota is lower");
+    check(codexTray.tooltip == L"剩余额度：37.6%\n下次重置：" + timestamp(snap.quota.windows[0].reset),
+          "tray tooltip preserves fractional remaining quota and uses the selected reset time");
+    snap.quota.windows[0].used = -1;
+    updateTray();
+    check(codexTray.usage == 95 &&
+              codexTray.tooltip == L"剩余额度：5.0%\n下次重置：" + timestamp(snap.quota.windows[1].reset),
+          "Codex falls back when the 5h percentage is invalid");
+    snap.quota.windows[0].used = 62.4;
     check(codexTray.added && !agyTray.added, "Codex alone uses one tray item");
     agy.exe = L"agy.exe";
     agy.quota = parseAgyUsage(R"({
@@ -375,23 +406,34 @@ int main() {
             {"id":"gemini-5h","window":"5h","remaining_fraction":0.126,
              "reset_time":"2026-12-04T16:30:00.000Z"},
             {"id":"gemini-weekly","window":"weekly","remaining_fraction":0},
+            {"id":"3p-5h","remaining_fraction":0.09,"reset_time":"2026-12-04T17:30:00.000Z"},
             {"id":"disabled","disabled":true,"remaining_fraction":0},
             {"id":"missing","window":"5h"},
             {"id":"invalid","remaining_fraction":1.2}
         ]}]}}
     })");
-    check(agy.quota.windows.size() == 2, "AGY skips disabled, missing and invalid quota fractions");
-    check(agy.quota.windows[0].used == 87.4 &&
+    check(agy.quota.windows.size() == 3, "AGY skips disabled, missing and invalid quota fractions");
+    check(agy.quota.windows[0].used == 87.4 && agy.quota.windows[0].seconds == FIVE_HOUR_WINDOW_SECONDS &&
               agy.quota.windows[0].reset == isoTime("2026-12-04T16:30:00Z") &&
-              agy.quota.windows[1].used == 100 && agy.quota.windows[1].reset == 0,
+              agy.quota.windows[1].used == 100 && agy.quota.windows[1].reset == 0 &&
+              agy.quota.windows[2].seconds == FIVE_HOUR_WINDOW_SECONDS,
           "AGY converts fractions to used percent and recognizes zero remaining");
     check(!parseAgyUsage(R"({"command":{"data":{"groups":[]}}})").usable(),
           "empty AGY output is unavailable");
     updateTray();
     check(codexTray.added && agyTray.added && codexTray.icon != agyTray.icon,
           "Codex and AGY register separate tray icons");
-    check(agyTray.tooltip.find(L"0.0%") != std::wstring::npos && codexTray.usage == 62.4,
-          "each icon uses its own provider's quota");
+    check(agyTray.usage == 91 &&
+              agyTray.tooltip == L"AGY · 剩余额度：9.0%\n下次重置：" + timestamp(agy.quota.windows[2].reset) &&
+              codexTray.usage == 62.4,
+          "AGY uses the lowest remaining 5h bucket across groups, independently of Codex");
+    agy.quota.windows[0].used = agy.quota.windows[2].used = -1;
+    updateTray();
+    check(agyTray.usage == 100 && agyTray.tooltip == L"AGY · 剩余额度：0.0%\n下次重置：未提供",
+          "AGY falls back to weekly when 5h data is unavailable");
+    agy.quota.windows[0].used = 87.4;
+    agy.quota.windows[2].used = 91;
+    updateTray();
     command(ID_SETTINGS);
     SendMessageW(window, MSG_TRAY, 0, MAKELPARAM(NIN_SELECT, AGY_TRAY_ID));
     check(tab == 0 && scrollY > 0 && IsWindowVisible(window), "AGY tray action opens its overview section");
