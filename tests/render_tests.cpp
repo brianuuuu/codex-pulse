@@ -222,12 +222,19 @@ int main() {
     settings = Settings{};
     settings.theme = 1;
     snap = demoSnapshot();
-    window = CreateWindowW(cls.lpszClassName, L"probe",
-                           WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                           20, 20, DEFAULT_WIDTH, DEFAULT_HEIGHT, nullptr, nullptr, inst, nullptr);
+    window = CreateWindowW(cls.lpszClassName, L"probe", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 20, 20,
+                           DEFAULT_WIDTH, DEFAULT_HEIGHT, nullptr, nullptr, inst, nullptr);
     KillTimer(window, 1);
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
+    {
+        RECT initialOuter{};
+        GetWindowRect(window, &initialOuter);
+        POINT initialOrigin{0, 0};
+        ClientToScreen(window, &initialOrigin);
+        check(initialOrigin.x == initialOuter.left && initialOrigin.y == initialOuter.top,
+              "frameless client area starts immediately on creation without a native title bar");
+    }
     demo = true;
     tab = 0;
     scrollY = 0;
@@ -250,9 +257,10 @@ int main() {
     updateCountdowns(1260);
     check(GetUpdateRect(window, nullptr, FALSE), "next minute updates countdown");
     ValidateRect(window, nullptr);
-    tab = TAB_ACTIVITY;
+    codexView = 1;
     updateCountdowns(1320);
-    check(!GetUpdateRect(window, nullptr, FALSE), "details page is not repainted by countdown");
+    check(!GetUpdateRect(window, nullptr, FALSE), "details view is not repainted by countdown");
+    codexView = 0;
     tab = TAB_CODEX;
     snap = demoSnapshot();
     auto savePreview = [&](const std::wstring &path) {
@@ -296,16 +304,16 @@ int main() {
     check(!autostart() && autostartRegistered() == priorStartup,
           "demo startup toggle changes only the preview");
     command(ID_AUTOSTART);
-    command(ID_ACTIVITY);
+    command(ID_OVERVIEW);
     command(ID_SESSIONS);
     check(pageCount() > 1, "long session history uses pages");
     command(ID_NEXT);
     check(activityPage == 1, "next page changes session page");
     command(ID_PREV);
     check(activityPage == 0, "previous page returns to first page");
-    command(ID_STATS);
+    command(ID_CODEX_QUOTA);
     const float pageWidth = sizeDip().first;
-    for (int page : {ID_OVERVIEW, ID_AGY, ID_ACTIVITY, ID_SETTINGS}) {
+    for (int page : {ID_OVERVIEW, ID_AGY, ID_SETTINGS}) {
         command(page);
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         layout();
@@ -315,6 +323,12 @@ int main() {
         check(maxScroll() == 0, "primary view hides the scrollbar");
         savePreview(L"dist/preview-page-" + std::to_wstring(page) + L".png");
     }
+    command(ID_STATS);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    layout();
+    check(contentHeight <= sizeDip().second, "codex trend view fits without scrolling");
+    savePreview(L"dist/preview-codex-trend.png");
+    command(ID_CODEX_QUOTA);
     // Empty and single-quota accounts must keep the summary and activity accessible.
     for (size_t quotas : {size_t(0), size_t(1)}) {
         command(ID_OVERVIEW);
@@ -414,6 +428,28 @@ int main() {
         ]}]}}
     })");
     check(agy.quota.windows.size() == 3, "AGY skips disabled, missing and invalid quota fractions");
+    check(agy.quota.windows[0].name == "Gemini 5 小时额度" &&
+              agy.quota.windows[1].name == "Gemini 每周额度" &&
+              agy.quota.windows[2].name == "Claude / GPT 5 小时额度",
+          "AGY labels align with Codex naming");
+    {
+        const auto reordered = parseAgyUsage(R"({
+            "command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6},
+                    {"id":"gemini-5h","window":"5h","remaining_fraction":0.8}
+                ]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"id":"3p-weekly","window":"weekly","remaining_fraction":0.5}
+                ]}
+            ]}}
+        })");
+        check(reordered.windows.size() == 3 &&
+                  reordered.windows[0].name == "Gemini 5 小时额度" &&
+                  reordered.windows[1].name == "Gemini 每周额度" &&
+                  reordered.windows[2].name == "Claude / GPT 每周额度",
+              "AGY orders 5h before weekly within each model family");
+    }
     check(agy.quota.windows[0].used == 87.4 && agy.quota.windows[0].seconds == FIVE_HOUR_WINDOW_SECONDS &&
               agy.quota.windows[0].reset == isoTime("2026-12-04T16:30:00Z") &&
               agy.quota.windows[1].used == 100 && agy.quota.windows[1].reset == 0 &&

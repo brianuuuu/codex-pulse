@@ -9,11 +9,33 @@ inline Quota parseAgyUsage(const std::string &output) {
     Quota quota;
     if (!groups.is_array())
         return quota;
+    auto endsWith = [](const std::string &s, const char *suffix) {
+        const size_t n = std::strlen(suffix);
+        return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+    };
+    auto startsWith = [](const std::string &s, const char *prefix) {
+        const size_t n = std::strlen(prefix);
+        return s.size() >= n && s.compare(0, n, prefix) == 0;
+    };
+    auto hasWord = [](const std::string &s, const char *needle) {
+        std::string lower = s;
+        for (char &c : lower)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return lower.find(needle) != std::string::npos;
+    };
+    struct Entry {
+        size_t familyOrder;
+        int periodRank;
+        Window window;
+    };
+    std::vector<Entry> entries;
+    std::map<std::string, size_t> familyIndex;
     std::set<std::string> seen;
     for (const auto &group : groups) {
         const auto &buckets = field(group, "buckets");
         if (!buckets.is_array())
             continue;
+        auto groupName = str(group, "display_name", str(group, "displayName", str(group, "name")));
         for (const auto &bucket : buckets) {
             if (boolean(bucket, "disabled"))
                 continue;
@@ -22,20 +44,49 @@ inline Quota parseAgyUsage(const std::string &output) {
             if (remaining < 0 || remaining > 1)
                 continue;
             auto id = str(bucket, "id", str(bucket, "bucket_id", str(bucket, "bucketId")));
-            auto label = str(bucket, "display_name", str(bucket, "displayName", id));
-            auto groupName = str(group, "display_name", str(group, "displayName"));
+            auto label = str(bucket, "display_name", str(bucket, "displayName", str(bucket, "name", id)));
             auto period = str(bucket, "window");
-            Window win;
-            win.name = !groupName.empty() && !period.empty() ? groupName + " · " + period : std::move(label);
-            if (win.name.empty() || (!id.empty() && !seen.insert(id).second))
+            if (!id.empty() && !seen.insert(id).second)
                 continue;
-            if (period == "5h" || (period.empty() && id.size() >= 3 && id.compare(id.size() - 3, 3, "-5h") == 0))
+            const bool is5h = period == "5h" || (period.empty() && endsWith(id, "-5h"));
+            const bool isWeekly = period == "weekly" || (period.empty() && endsWith(id, "-weekly"));
+            std::string family = groupName;
+            std::string prefix = groupName;
+            if (startsWith(id, "gemini-") || (id.empty() && hasWord(groupName, "gemini"))) {
+                family = "gemini";
+                prefix = "Gemini";
+            } else if (startsWith(id, "3p-") || hasWord(groupName, "claude") || hasWord(groupName, "gpt")) {
+                family = "3p";
+                prefix = "Claude / GPT";
+            } else if (family.empty()) {
+                family = id;
+            }
+            Window win;
+            if (is5h) {
                 win.seconds = FIVE_HOUR_WINDOW_SECONDS;
+                win.name = prefix.empty() ? "5 小时额度" : prefix + " 5 小时额度";
+            } else if (isWeekly) {
+                win.seconds = 604800;
+                win.name = prefix.empty() ? "每周额度" : prefix + " 每周额度";
+            } else {
+                win.name = !prefix.empty() && !period.empty() ? prefix + " · " + period : std::move(label);
+            }
+            if (win.name.empty())
+                continue;
             win.used = std::round((1 - remaining) * 10000) / 100;
             win.reset = isoTime(str(bucket, "reset_time", str(bucket, "resetTime")));
-            quota.windows.push_back(std::move(win));
+            const auto [it, inserted] = familyIndex.emplace(family, familyIndex.size());
+            (void)inserted;
+            entries.push_back({it->second, is5h ? 0 : isWeekly ? 1 : 2, std::move(win)});
         }
     }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        if (a.familyOrder != b.familyOrder)
+            return a.familyOrder < b.familyOrder;
+        return a.periodRank < b.periodRank;
+    });
+    for (auto &entry : entries)
+        quota.windows.push_back(std::move(entry.window));
     if (quota.usable()) {
         quota.source = "agy";
         quota.observed = std::time(nullptr);
