@@ -9,7 +9,7 @@ using namespace pulse;
 using namespace Gdiplus;
 namespace {
 constexpr wchar_t CLASS_NAME[] = L"CodexPulse.Window.1";
-constexpr wchar_t APP_VERSION[] = L"1.0.14";
+constexpr wchar_t APP_VERSION[] = L"1.0.15";
 constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2, MSG_LAYOUT = WM_APP + 4, MSG_AGY_READY = WM_APP + 5;
 constexpr UINT CODEX_TRAY_ID = 1, AGY_TRAY_ID = 2;
 struct TrayItem {

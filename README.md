@@ -1,6 +1,6 @@
-# Codex Pulse 1.0.14
+# Codex Pulse 1.0.15
 
-1.0.14 将 Windows 托盘额度改为优先显示 5 小时窗口，并把 AGY 图标改为圆环。更新时请先从托盘菜单退出旧进程，再替换 EXE。详见 `CHANGELOG.md`。
+1.0.15 彻底重构主界面为液态玻璃卡片风格，支持标题栏一键切换浅色/深色，并将 Codex（内置明细子页）与 AGY 拆分为字段对齐的独立页面。更新时请先从托盘菜单退出旧进程，再替换 EXE。详见 `CHANGELOG.md`。
 
 一个轻量、原生、中文界面的 Windows Codex 用量工具。**只需要 `CodexPulse.exe` 即可运行**，无需安装 Python、Node.js、.NET、Java、WebView2 或 VC++ Redistributable。
 
@@ -8,11 +8,11 @@
 
 ## 下载
 
-前往 [GitHub Releases](https://github.com/brianuuuu/codex-pulse/releases/latest)，下载 **CodexPulse-v1.0.14-windows-x64.zip**，解压后双击 `CodexPulse.exe`。Release 附带 SHA-256 校验文件；GitHub 自动生成的 Source code 下载项只包含源码。
+前往 [GitHub Releases](https://github.com/brianuuuu/codex-pulse/releases/latest)，下载 **CodexPulse-v1.0.15-windows-x64.zip**，解压后双击 `CodexPulse.exe`。Release 附带 SHA-256 校验文件；GitHub 自动生成的 Source code 下载项只包含源码。
 
 ## 源码仓库
 
-当前仓库对应 **1.0.14**，包含简化后的平面布局、融合标题栏、细边框竖向托盘进度条、浅色任务栏适配和默认自启动功能。可执行文件在 Release 中发布，构建缓存不提交到 Git。
+当前仓库对应 **1.0.15**，包含液态玻璃卡片主界面、浅色/深色一键切换、Codex 与 AGY 对齐分页、细边框竖向托盘进度条、AGY 托盘圆环与默认自启动功能。可执行文件在 Release 中发布，构建缓存不提交到 Git。
 
 在 Windows 上克隆到你的开发目录：
 

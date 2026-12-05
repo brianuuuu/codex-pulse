@@ -1,5 +1,7 @@
 #pragma once
 #include "platform.hpp"
+#include <cctype>
+#include <cstring>
 #include <cwchar>
 
 namespace pulse {
