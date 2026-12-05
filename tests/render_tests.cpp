@@ -250,10 +250,10 @@ int main() {
     updateCountdowns(1260);
     check(GetUpdateRect(window, nullptr, FALSE), "next minute updates countdown");
     ValidateRect(window, nullptr);
-    tab = 1;
+    tab = TAB_ACTIVITY;
     updateCountdowns(1320);
     check(!GetUpdateRect(window, nullptr, FALSE), "details page is not repainted by countdown");
-    tab = 0;
+    tab = TAB_CODEX;
     snap = demoSnapshot();
     auto savePreview = [&](const std::wstring &path) {
         RECT client{};
@@ -305,7 +305,7 @@ int main() {
     check(activityPage == 0, "previous page returns to first page");
     command(ID_STATS);
     const float pageWidth = sizeDip().first;
-    for (int page : {ID_OVERVIEW, ID_ACTIVITY, ID_SETTINGS}) {
+    for (int page : {ID_OVERVIEW, ID_AGY, ID_ACTIVITY, ID_SETTINGS}) {
         command(page);
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         layout();
@@ -338,6 +338,9 @@ int main() {
     command(ID_OVERVIEW);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     savePreview(L"dist/preview-dark.png");
+    command(ID_AGY);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    savePreview(L"dist/preview-agy-dark.png");
     command(ID_APPEARANCE);
     check(!effectiveDark(), "title-bar theme toggle switches back to light mode");
     command(ID_OVERVIEW);
@@ -434,7 +437,7 @@ int main() {
     updateTray();
     command(ID_SETTINGS);
     SendMessageW(window, MSG_TRAY, 0, MAKELPARAM(NIN_SELECT, AGY_TRAY_ID));
-    check(tab == 0 && scrollY > 0 && IsWindowVisible(window), "AGY tray action opens its overview section");
+    check(tab == TAB_AGY && scrollY == 0 && IsWindowVisible(window), "AGY tray action opens the AGY page");
     agy.error = L"AGY 额度查询超时";
     updateTray();
     check(agyTray.added && agyTray.usage == -1 && agy.quota.usable() &&
