@@ -222,8 +222,9 @@ int main() {
     settings = Settings{};
     settings.theme = 1;
     snap = demoSnapshot();
-    window = CreateWindowW(cls.lpszClassName, L"probe", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 20, 20,
-                           DEFAULT_WIDTH, DEFAULT_HEIGHT, nullptr, nullptr, inst, nullptr);
+    window = CreateWindowW(cls.lpszClassName, L"probe",
+                           WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+                           20, 20, DEFAULT_WIDTH, DEFAULT_HEIGHT, nullptr, nullptr, inst, nullptr);
     KillTimer(window, 1);
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
@@ -310,8 +311,8 @@ int main() {
         layout();
         auto [width, height] = sizeDip();
         check(std::abs(width - pageWidth) < .01f, "tabs keep the same content width");
-        check(contentHeight <= height - FOOTER, "primary view fits without scrolling");
-        check((GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL) == 0, "primary view hides the scrollbar");
+        check(contentHeight <= height, "primary view fits without scrolling");
+        check(maxScroll() == 0, "primary view hides the scrollbar");
         savePreview(L"dist/preview-page-" + std::to_wstring(page) + L".png");
     }
     // Empty and single-quota accounts must keep the summary and activity accessible.
@@ -322,38 +323,35 @@ int main() {
         snap.status = "当前账户尚未提供订阅额度，请登录后刷新；本机 Token 仍可查看。";
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         layout();
-        check(contentHeight <= sizeDip().second - FOOTER, "empty and single-quota overview fits");
-        check((GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL) == 0,
-              "empty and single-quota overview needs no scrollbar");
+        check(contentHeight <= sizeDip().second, "empty and single-quota overview fits");
+        check(maxScroll() == 0, "empty and single-quota overview needs no scrollbar");
         savePreview(L"dist/preview-quota-count-" + std::to_wstring(quotas) + L".png");
     }
     snap = demoSnapshot();
     snap.quota.limitReached = true;
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     layout();
-    check(contentHeight <= sizeDip().second - FOOTER, "quota limit warning fits below local activity");
+    check(contentHeight <= sizeDip().second, "quota limit badge keeps overview within window");
     snap = demoSnapshot();
-    settings.theme = 2;
-    updateColors();
+    command(ID_APPEARANCE);
+    check(effectiveDark(), "title-bar theme toggle switches to dark mode");
     command(ID_OVERVIEW);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     savePreview(L"dist/preview-dark.png");
-    settings.theme = 1;
-    updateColors();
+    command(ID_APPEARANCE);
+    check(!effectiveDark(), "title-bar theme toggle switches back to light mode");
     command(ID_OVERVIEW);
     snap.quota.windows.resize(8, snap.quota.windows.front());
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     layout();
-    check((GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL) != 0,
-          "extra quota windows remain reachable by overflow scrolling");
+    check(maxScroll() > 0, "extra quota windows remain reachable by overflow scrolling");
     check(std::abs(sizeDip().first - pageWidth) < .01f,
           "overflow scrollbar does not shrink cards or navigation");
     snap = demoSnapshot();
     command(ID_OVERVIEW);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     layout();
-    check((GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL) == 0,
-          "scrollbar disappears when normal content returns");
+    check(maxScroll() == 0, "scrollbar disappears when normal content returns");
     check(std::abs(sizeDip().first - pageWidth) < .01f,
           "content width stays stable after overflow clears");
     // Integrated chrome must keep native window operations and hit targets.

@@ -3,12 +3,14 @@
 #include "tray_icon.hpp"
 #include "ui_icons.hpp"
 #include <commctrl.h>
+#include <cwctype>
 #include <shobjidl.h>
 using namespace pulse;
 using namespace Gdiplus;
 namespace {
 constexpr wchar_t CLASS_NAME[] = L"CodexPulse.Window.1";
-constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2, MSG_AGY_READY = WM_APP + 5;
+constexpr wchar_t APP_VERSION[] = L"1.0.14";
+constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2, MSG_LAYOUT = WM_APP + 4, MSG_AGY_READY = WM_APP + 5;
 constexpr UINT CODEX_TRAY_ID = 1, AGY_TRAY_ID = 2;
 struct TrayItem {
     UINT id;
@@ -33,24 +35,40 @@ struct AgyState {
 AgyState agy;
 constexpr int ID_OVERVIEW = 100, ID_ACTIVITY = 101, ID_SETTINGS = 102, ID_REFRESH = 103, ID_COPY = 104,
               ID_MORE = 105, ID_THEME = 110, ID_INTERVAL = 111, ID_ONLINE = 112, ID_TRAY = 113,
-              ID_NOTIFY = 114, ID_HOME = 115, ID_AUTOSTART = 116, ID_RESET_HOME = 117, ID_STATUS = 118,
-              ID_ABOUT = 119, ID_STATS = 120, ID_MODELS = 121, ID_SESSIONS = 122, ID_PREV = 123,
-              ID_NEXT = 124, ID_MINIMIZE = 125, ID_MAXIMIZE = 126, ID_CLOSE = 127;
-constexpr int DEFAULT_WIDTH = 480, DEFAULT_HEIGHT = 480;
-constexpr int TITLE_HEIGHT = 36, BODY_TOP = 70, FOOTER = 32;
-constexpr int SUMMARY_TOP = BODY_TOP + 16, QUOTA_TOP = BODY_TOP + 100, QUOTA_STEP = 112, RESET_ROW = 64;
+              ID_NOTIFY = 114, ID_HOME = 115, ID_AUTOSTART = 116, ID_RESET_HOME = 117, ID_STATS = 120,
+              ID_MODELS = 121, ID_SESSIONS = 122, ID_PREV = 123, ID_NEXT = 124, ID_MINIMIZE = 125,
+              ID_MAXIMIZE = 126, ID_CLOSE = 127, ID_APPEARANCE = 128;
+
+// Layout grid, in device-independent pixels.
+constexpr int DEFAULT_WIDTH = 460, DEFAULT_HEIGHT = 600, MIN_WIDTH = 420, MIN_HEIGHT = 440;
+constexpr int TITLE_HEIGHT = 40, NAV_TOP = 44, NAV_HEIGHT = 32, BODY_TOP = 86, BOTTOM_PAD = 16;
+constexpr float PAD = 16, GAP = 12, LABEL_H = 26, CARD_RADIUS = 14;
+constexpr int SUMMARY_TOP = BODY_TOP + 6, SUMMARY_HEIGHT = 68;
+constexpr int QUOTA_TOP = SUMMARY_TOP + SUMMARY_HEIGHT + 12 + 26;
+constexpr int QUOTA_HEIGHT = 106, QUOTA_STEP = QUOTA_HEIGHT + 12, RESET_ROW = 80, EMPTY_HEIGHT = 72;
+constexpr int TOKEN_HEIGHT = 68;
+constexpr int SEGMENT_TOP = BODY_TOP + 6, SEGMENT_HEIGHT = 28, SEGMENT_WIDTH = 64;
+constexpr int LIST_TOP = SEGMENT_TOP + SEGMENT_HEIGHT + 12, LIST_ROW = 52, PAGER = 44;
+constexpr int CHART_HEIGHT = 172, TODAY_HEIGHT = 150;
+constexpr int SETTING_ROW = 46, SETTING_COUNT = 6;
+constexpr int DIR_TOP = SEGMENT_TOP + SETTING_ROW * SETTING_COUNT + 12 + 26, DIR_HEIGHT = 64;
+constexpr int CAPTION_BUTTON = 46, ACTION = 30;
+
 int activityView = 0, activityPage = 0;
 HWND tooltip = nullptr;
 HFONT tooltipFont = nullptr;
 std::wstring tooltipBuffer;
 bool copied = false;
-int hoveredControl = 0;
+int hoveredControl = 0, themePick = -1;
 HWND window = nullptr;
 HINSTANCE instance = nullptr;
 float dpiScale = 1;
 int tab = 0, scrollY = 0, contentHeight = 0;
+bool scrollHover = false, scrollDrag = false;
+float dragOrigin = 0;
+int dragScroll = 0;
 Settings settings;
-bool demo = false, busy = false, closing = false;
+bool demo = false, busy = false, closing = false, backdrop = false;
 unsigned generation = 0;
 std::thread worker;
 std::atomic<bool> stopping{false};
@@ -73,20 +91,24 @@ struct Snapshot {
 };
 Snapshot snap, pending;
 unsigned pendingGeneration = 0;
+
 struct Palette {
-    Color bg, chrome, text, muted, line, accent, soft, warning, track, chart;
+    bool dark = false;
+    Color base, text, secondary, tertiary, accent, accentEnd, success, warning, critical;
+    Color glass, sheen, rimTop, rimBottom, outline, shadow, track, thumb, hover, pressed, separator;
+    Color switchOff, blobA, blobB, blobC;
 };
 Palette colors;
 std::map<int, HWND> controls;
 namespace TypeSize {
-constexpr float caption = 11.f, body = 13.f, heading = 12.f, title = 12.f;
-constexpr float navigation = 13.f, quota = 18.f, metric = 16.f, listValue = 13.f;
+constexpr float caption = 11.5f, body = 13.f, heading = 12.f, title = 13.f, navigation = 13.f;
+constexpr float quota = 22.f, metric = 19.f, listValue = 13.f, label = 12.5f, avatar = 17.f;
 } // namespace TypeSize
 std::wstring uiFont = L"Segoe UI";
 std::wstring emphasisFont;
 void chooseFont() {
-    // Match the Windows workbench font stack. GDI+ supplies per-glyph fallback
-    // for Chinese within the same layout instead of switching whole strings.
+    // Match the Windows font stack. GDI+ supplies per-glyph fallback for
+    // Chinese within the same layout instead of switching whole strings.
     for (auto name : {L"Segoe UI", L"Microsoft YaHei UI", L"Microsoft YaHei", L"Noto Sans CJK SC",
                       L"Arial", L"DejaVu Sans"}) {
         FontFamily family(name);
@@ -105,7 +127,7 @@ struct TextFace {
     INT style;
 };
 TextFace textFace(const std::wstring &, bool emphasis = false) {
-    // Prefer a real medium face; do not synthesize heavy bold for CJK fallbacks.
+    // Prefer a real semibold face; do not synthesize heavy bold for CJK fallbacks.
     return {(emphasis && !emphasisFont.empty() ? emphasisFont : uiFont).c_str(), FontStyleRegular};
 }
 int px(float x) {
@@ -114,52 +136,187 @@ int px(float x) {
 std::pair<float, float> sizeDip() {
     RECT r{};
     GetClientRect(window, &r);
-    // Keep card and navigation widths stable when a page needs the native scrollbar.
-    // The bar occupies the existing right gutter, outside the cards and controls.
-    if (GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL)
-        r.right += GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window));
     return {r.right / dpiScale, r.bottom / dpiScale};
 }
+int maxScroll() {
+    return std::max(0, contentHeight - static_cast<int>(sizeDip().second));
+}
+DWORD windowsBuild() {
+    using RtlGetVersionFn = LONG(WINAPI *)(OSVERSIONINFOW *);
+    static const DWORD build = [] {
+        OSVERSIONINFOW info{};
+        info.dwOSVersionInfoSize = sizeof info;
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        auto fn = ntdll ? reinterpret_cast<RtlGetVersionFn>(
+                              reinterpret_cast<void (*)()>(GetProcAddress(ntdll, "RtlGetVersion")))
+                        : nullptr;
+        return fn && fn(&info) == 0 ? info.dwBuildNumber : static_cast<DWORD>(0);
+    }();
+    return build;
+}
+DWORD personalize(const wchar_t *name, DWORD fallback) {
+    DWORD value = fallback, n = sizeof value;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", name,
+                 RRF_RT_REG_DWORD, nullptr, &value, &n);
+    return value;
+}
 bool systemDark() {
-    DWORD value = 1, n = sizeof value;
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &n);
-    return value == 0;
+    return personalize(L"AppsUseLightTheme", 1) == 0;
+}
+bool effectiveDark() {
+    return settings.theme == 2 || (settings.theme == 0 && systemDark());
+}
+Color alpha(const Color &c, int a) {
+    return Color(static_cast<BYTE>(std::clamp(a, 0, 255)), c.GetR(), c.GetG(), c.GetB());
+}
+HMODULE uxtheme() {
+    static HMODULE module = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module;
+}
+void applyNativeTheme(bool dark) {
+    // Popup menus and tooltips follow the window theme where Windows supports it.
+    HMODULE ux = uxtheme();
+    if (!ux)
+        return;
+    if (windowsBuild() >= 18362) {
+        using SetPreferredAppMode = int(WINAPI *)(int);
+        using FlushMenuThemes = void(WINAPI *)();
+        auto setMode = reinterpret_cast<SetPreferredAppMode>(
+            reinterpret_cast<void (*)()>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
+        auto flush = reinterpret_cast<FlushMenuThemes>(
+            reinterpret_cast<void (*)()>(GetProcAddress(ux, MAKEINTRESOURCEA(136))));
+        if (setMode)
+            setMode(dark ? 2 : 3);
+        if (flush)
+            flush();
+    }
+    if (tooltip) {
+        using SetWindowThemeFn = HRESULT(WINAPI *)(HWND, LPCWSTR, LPCWSTR);
+        auto setTheme = reinterpret_cast<SetWindowThemeFn>(
+            reinterpret_cast<void (*)()>(GetProcAddress(ux, "SetWindowTheme")));
+        if (setTheme)
+            setTheme(tooltip, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    }
+}
+void applyBackdrop() {
+    // Windows 11 22H2+ renders a live acrylic backdrop behind the translucent
+    // layers. Elsewhere, or with transparency disabled, an opaque ambient
+    // gradient stands in so the glass panels keep their depth.
+    if (!window)
+        return;
+    const bool want = windowsBuild() >= 22621 && personalize(L"EnableTransparency", 1) != 0;
+    int type = want ? 3 : 1;
+    const bool ok = want && SUCCEEDED(DwmSetWindowAttribute(window, 38, &type, sizeof type));
+    if (!ok && backdrop) {
+        type = 1;
+        DwmSetWindowAttribute(window, 38, &type, sizeof type);
+    }
+    MARGINS margins = ok ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
+    DwmExtendFrameIntoClientArea(window, &margins);
+    backdrop = ok;
+}
+void invalidateAll() {
+    if (window)
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 void updateColors() {
-    bool dark = settings.theme == 2 || (settings.theme == 0 && systemDark());
-    colors =
-        dark ? Palette{Color(31, 31, 31), Color(24, 24, 24), Color(204, 204, 204), Color(157, 157, 157),
-                       Color(43, 43, 43), Color(0, 120, 212), Color(43, 43, 43), Color(204, 167, 0),
-                       Color(60, 60, 60), Color(38, 79, 120)}
-             : Palette{Color(255, 255, 255), Color(248, 248, 248), Color(59, 59, 59), Color(97, 97, 97),
-                       Color(229, 229, 229), Color(0, 95, 184), Color(232, 232, 232), Color(157, 93, 0),
-                       Color(212, 212, 212), Color(151, 187, 221)};
+    const bool dark = effectiveDark();
+    Palette p;
+    p.dark = dark;
+    if (dark) {
+        p.base = backdrop ? Color(150, 18, 19, 24) : Color(255, 14, 15, 19);
+        p.text = Color(245, 245, 247);
+        p.secondary = Color(161, 161, 168);
+        p.tertiary = Color(112, 112, 120);
+        p.accent = Color(10, 132, 255);
+        p.accentEnd = Color(94, 92, 230);
+        p.success = Color(48, 209, 88);
+        p.warning = Color(255, 159, 10);
+        p.critical = Color(255, 69, 58);
+        p.glass = Color(24, 255, 255, 255);
+        p.sheen = Color(22, 255, 255, 255);
+        p.rimTop = Color(68, 255, 255, 255);
+        p.rimBottom = Color(14, 255, 255, 255);
+        p.outline = Color(70, 0, 0, 0);
+        p.shadow = Color(70, 0, 0, 0);
+        p.track = Color(24, 255, 255, 255);
+        p.thumb = Color(40, 255, 255, 255);
+        p.hover = Color(16, 255, 255, 255);
+        p.pressed = Color(28, 255, 255, 255);
+        p.separator = Color(20, 255, 255, 255);
+        p.switchOff = Color(52, 255, 255, 255);
+        p.blobA = Color(70, 10, 132, 255);
+        p.blobB = Color(60, 94, 92, 230);
+        p.blobC = Color(34, 100, 210, 255);
+    } else {
+        p.base = backdrop ? Color(110, 246, 247, 251) : Color(255, 236, 239, 245);
+        p.text = Color(29, 29, 31);
+        p.secondary = Color(104, 104, 112);
+        p.tertiary = Color(142, 142, 150);
+        p.accent = Color(0, 122, 255);
+        p.accentEnd = Color(88, 86, 214);
+        p.success = Color(30, 150, 66);
+        p.warning = Color(196, 108, 0);
+        p.critical = Color(215, 0, 21);
+        p.glass = Color(150, 255, 255, 255);
+        p.sheen = Color(110, 255, 255, 255);
+        p.rimTop = Color(230, 255, 255, 255);
+        p.rimBottom = Color(70, 255, 255, 255);
+        p.outline = Color(16, 0, 0, 0);
+        p.shadow = Color(26, 30, 40, 70);
+        p.track = Color(16, 0, 0, 30);
+        p.thumb = Color(250, 255, 255, 255);
+        p.hover = Color(12, 0, 0, 30);
+        p.pressed = Color(22, 0, 0, 30);
+        p.separator = Color(18, 0, 0, 30);
+        p.switchOff = Color(36, 0, 0, 30);
+        p.blobA = Color(80, 0, 122, 255);
+        p.blobB = Color(64, 175, 82, 222);
+        p.blobC = Color(54, 48, 176, 199);
+    }
+    colors = p;
     BOOL value = dark;
     DwmSetWindowAttribute(window, 20, &value, sizeof value);
-    COLORREF border = RGB(colors.line.GetR(), colors.line.GetG(), colors.line.GetB());
+    COLORREF border = 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
     DwmSetWindowAttribute(window, 34, &border, sizeof border);
-    InvalidateRect(window, nullptr, FALSE);
-    for (auto [id, h] : controls)
-        InvalidateRect(h, nullptr, FALSE);
+    applyNativeTheme(dark);
+    invalidateAll();
 }
-void rounded(Graphics &g, RectF r, float radius, Color color) {
-    if (r.Width <= 0 || r.Height <= 0)
-        return;
-    if (radius <= 0) {
-        SolidBrush brush(color);
-        g.FillRectangle(&brush, r);
+
+// ---------------------------------------------------------------- drawing
+void roundedPath(GraphicsPath &p, const RectF &r, float radius) {
+    float d = std::min({radius * 2, r.Width, r.Height});
+    if (d <= 0) {
+        p.AddRectangle(r);
         return;
     }
-    float d = std::min({radius * 2, r.Width, r.Height});
-    GraphicsPath p;
     p.AddArc(r.X, r.Y, d, d, 180, 90);
     p.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90);
     p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
     p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
     p.CloseFigure();
-    SolidBrush b(color);
-    g.FillPath(&b, &p);
+}
+void rounded(Graphics &g, RectF r, float radius, Color color) {
+    if (r.Width <= 0 || r.Height <= 0 || !color.GetA())
+        return;
+    SolidBrush brush(color);
+    if (radius <= 0) {
+        g.FillRectangle(&brush, r);
+        return;
+    }
+    GraphicsPath p;
+    roundedPath(p, r, radius);
+    g.FillPath(&brush, &p);
+}
+void gradientRounded(Graphics &g, RectF r, float radius, Color from, Color to, bool vertical) {
+    if (r.Width <= 0 || r.Height <= 0)
+        return;
+    LinearGradientBrush brush(PointF(r.X - 1, r.Y - 1),
+                              vertical ? PointF(r.X - 1, r.GetBottom() + 1) : PointF(r.GetRight() + 1, r.Y - 1),
+                              from, to);
+    GraphicsPath p;
+    roundedPath(p, r, radius);
+    g.FillPath(&brush, &p);
 }
 void hairline(Graphics &g, float x1, float y1, float x2, float y2, Color color) {
     // Snap after all DPI/scroll transforms: separators remain one opaque
@@ -178,46 +335,120 @@ void hairline(Graphics &g, float x1, float y1, float x2, float y2, Color color) 
     g.FillRectangle(&brush, x, y, std::max(1, right - x), std::max(1, bottom - y));
     g.Restore(state);
 }
-void divider(Graphics &g, float y, float width) {
-    hairline(g, 24, y, width - 24, y, colors.line);
+// A translucent panel: soft outer shadow, frosted fill, top sheen and a
+// specular rim that fades toward the bottom edge.
+void glassPanel(Graphics &g, const RectF &r, float radius, Color fill, bool shadow = true) {
+    if (r.Width <= 0 || r.Height <= 0)
+        return;
+    GraphicsPath path;
+    roundedPath(path, r, radius);
+    if (shadow && colors.shadow.GetA()) {
+        auto state = g.Save();
+        g.SetClip(&path, CombineModeExclude);
+        for (int i = 4; i >= 1; --i) {
+            const float spread = static_cast<float>(i);
+            RectF s(r.X - spread * .5f, r.Y + spread * .4f, r.Width + spread, r.Height + spread * .8f);
+            rounded(g, s, radius + spread * .5f, alpha(colors.shadow, colors.shadow.GetA() * (5 - i) / 10));
+        }
+        g.Restore(state);
+    }
+    SolidBrush brush(fill);
+    g.FillPath(&brush, &path);
+    {
+        LinearGradientBrush sheen(PointF(0, r.Y - 1), PointF(0, r.GetBottom() + 1), colors.sheen,
+                                  alpha(colors.sheen, 0));
+        Color stops[] = {colors.sheen, alpha(colors.sheen, 0), alpha(colors.sheen, 0)};
+        REAL positions[] = {0.f, .55f, 1.f};
+        sheen.SetInterpolationColors(stops, positions, 3);
+        g.FillPath(&sheen, &path);
+    }
+    if (colors.outline.GetA()) {
+        GraphicsPath outer;
+        roundedPath(outer, RectF(r.X - .5f, r.Y - .5f, r.Width + 1, r.Height + 1), radius + .5f);
+        Pen pen(colors.outline, 1.f);
+        g.DrawPath(&pen, &outer);
+    }
+    LinearGradientBrush rimBrush(PointF(0, r.Y - 1), PointF(0, r.GetBottom() + 1), colors.rimTop, colors.rimBottom);
+    Pen rim(&rimBrush, 1.f);
+    GraphicsPath inner;
+    roundedPath(inner, RectF(r.X + .5f, r.Y + .5f, r.Width - 1, r.Height - 1), std::max(0.f, radius - .5f));
+    g.DrawPath(&rim, &inner);
 }
+void glassPanel(Graphics &g, const RectF &r, float radius = CARD_RADIUS) {
+    glassPanel(g, r, radius, colors.glass);
+}
+void segmentTrack(Graphics &g, const RectF &r, float radius) {
+    rounded(g, r, radius, colors.track);
+    GraphicsPath inner;
+    roundedPath(inner, RectF(r.X + .5f, r.Y + .5f, r.Width - 1, r.Height - 1), radius - .5f);
+    Pen pen(alpha(colors.separator, colors.separator.GetA() / 2), 1.f);
+    g.DrawPath(&pen, &inner);
+}
+enum class Weight { Regular, Semibold };
 void text(Graphics &g, const std::wstring &s, float x, float y, float w, float h, float fontSize, Color c,
-          bool bold = false, StringAlignment align = StringAlignmentNear, bool wrap = false) {
-    const auto face = textFace(s, bold);
+          Weight weight = Weight::Regular, StringAlignment align = StringAlignmentNear, bool wrap = false,
+          StringTrimming trimming = StringTrimmingEllipsisCharacter) {
+    if (s.empty() || w <= 0 || h <= 0)
+        return;
+    const auto face = textFace(s, weight == Weight::Semibold);
     Font f(face.family, fontSize, face.style, UnitPixel);
-    StringFormat fmt;
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(wrap ? StringFormatFlagsLineLimit : StringFormatFlagsNoWrap);
     fmt.SetAlignment(align);
     fmt.SetLineAlignment(StringAlignmentCenter);
-    fmt.SetTrimming(wrap ? StringTrimmingEllipsisWord : StringTrimmingEllipsisCharacter);
-    if (!wrap)
-        fmt.SetFormatFlags(StringFormatFlagsNoWrap);
+    fmt.SetTrimming(wrap ? StringTrimmingEllipsisWord : trimming);
     SolidBrush b(c);
     g.DrawString(s.c_str(), -1, &f, RectF(x, y, w, h), &fmt, &b);
 }
-void fittedNumber(Graphics &g, const std::wstring &value, float x, float y, float w, float h) {
-    StringFormat format(StringFormat::GenericTypographic());
-    format.SetFormatFlags(StringFormatFlagsNoWrap);
-    format.SetLineAlignment(StringAlignmentCenter);
-    format.SetTrimming(StringTrimmingNone);
-    float fontSize = TypeSize::metric;
-    const auto face = textFace(value);
-    Font initial(face.family, fontSize, face.style, UnitPixel);
-    RectF measured;
-    g.MeasureString(value.c_str(), -1, &initial, PointF(0, 0), &format, &measured);
-    if (measured.Width > w - 2)
-        fontSize *= std::max(0.4f, (w - 2) / measured.Width);
-    Font fitted(face.family, fontSize, face.style, UnitPixel);
-    SolidBrush brush(colors.text);
-    g.DrawString(value.c_str(), -1, &fitted, RectF(x, y, w, h), &format, &brush);
+float measure(Graphics &g, const std::wstring &s, float fontSize, Weight weight = Weight::Regular) {
+    if (s.empty())
+        return 0;
+    const auto face = textFace(s, weight == Weight::Semibold);
+    Font f(face.family, fontSize, face.style, UnitPixel);
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces);
+    RectF bounds;
+    g.MeasureString(s.c_str(), -1, &f, PointF(0, 0), &fmt, &bounds);
+    return bounds.Width;
 }
-void label(Graphics &g, const std::wstring &name, const std::wstring &value, float y, float width,
-           Color valueColor) {
-    text(g, name, 40, y, width * .50f, 28, TypeSize::body, colors.muted);
-    text(g, value, width * .50f, y, width * .50f - 40, 28, TypeSize::body, valueColor, false,
-         StringAlignmentFar);
+void fittedText(Graphics &g, const std::wstring &value, float x, float y, float w, float h, float fontSize,
+                Color c, Weight weight = Weight::Semibold) {
+    const float width = measure(g, value, fontSize, weight);
+    if (width > w - 2)
+        fontSize *= std::max(.5f, (w - 2) / width);
+    text(g, value, x, y, w, h, fontSize, c, weight, StringAlignmentNear, false, StringTrimmingNone);
 }
-void section(Graphics &g, const std::wstring &s, float y, float w) {
-    text(g, s, 24, y, w - 48, 24, TypeSize::heading, colors.muted, true);
+void brandMark(Graphics &g, float x, float y, float s) {
+    GraphicsPath p;
+    roundedPath(p, RectF(x, y, s, s), s * .3f);
+    LinearGradientBrush fill(PointF(x, y), PointF(x + s, y + s), Color(255, 10, 132, 255), Color(255, 94, 92, 230));
+    g.FillPath(&fill, &p);
+    Pen pen(Color(255, 255, 255, 255), s * .095f);
+    pen.SetStartCap(LineCapRound);
+    pen.SetEndCap(LineCapRound);
+    pen.SetLineJoin(LineJoinRound);
+    PointF line[] = {{x + s * .16f, y + s * .54f}, {x + s * .34f, y + s * .54f}, {x + s * .45f, y + s * .28f},
+                     {x + s * .58f, y + s * .74f}, {x + s * .68f, y + s * .46f}, {x + s * .84f, y + s * .46f}};
+    g.DrawLines(&pen, line, 6);
+}
+void blob(Graphics &g, float cx, float cy, float radius, Color c) {
+    GraphicsPath p;
+    p.AddEllipse(cx - radius, cy - radius, radius * 2, radius * 2);
+    PathGradientBrush brush(&p);
+    brush.SetCenterColor(c);
+    Color surround = alpha(c, 0);
+    INT n = 1;
+    brush.SetSurroundColors(&surround, &n);
+    brush.SetBlendBellShape(1.f, 1.f);
+    g.FillPath(&brush, &p);
+}
+void drawBackdrop(Graphics &g, float w, float h) {
+    SolidBrush base(colors.base);
+    g.FillRectangle(&base, -1.f, -1.f, w + 2, h + 2);
+    const int scale = backdrop ? 2 : 1;
+    blob(g, w * .08f, -h * .05f, w * .75f, alpha(colors.blobA, colors.blobA.GetA() / scale));
+    blob(g, w * 1.02f, h * .5f, w * .7f, alpha(colors.blobB, colors.blobB.GetA() / scale));
+    blob(g, w * .2f, h * 1.05f, w * .65f, alpha(colors.blobC, colors.blobC.GetA() / scale));
 }
 std::wstring sourceLabel() {
     if (demo)
@@ -233,34 +464,6 @@ std::wstring statusLabel() {
         return L"正在后台刷新…";
     return wide(snap.status);
 }
-RectF quotaBounds(size_t index, float width, float top = QUOTA_TOP) {
-    const float columnWidth = (width - 72) / 2;
-    return RectF(24 + static_cast<float>(index % 2) * (columnWidth + 24),
-                 top + static_cast<float>(index / 2) * QUOTA_STEP, columnWidth, 104);
-}
-void drawQuota(Graphics &g, const Window &q, const RectF &r) {
-    const float x = r.X, y = r.Y, width = r.Width;
-    text(g, windowName(q), x, y, width, 20, TypeSize::body, colors.text);
-    Color tone = q.used >= 90 ? colors.warning : colors.accent;
-    text(g, percent(q.used), x, y + 24, width - 30, 28, TypeSize::quota,
-         q.used >= 90 ? colors.warning : colors.text);
-    text(g, L"已用", r.GetRight() - 30, y + 30, 30, 18, TypeSize::caption, colors.muted, false,
-         StringAlignmentFar);
-    rounded(g, RectF(x, y + 56, width, 3), .5f, colors.track);
-    if (q.valid() && q.used > 0)
-        rounded(g, RectF(x, y + 56, width * static_cast<float>(q.used / 100), 3), .5f, tone);
-    text(g, q.reset ? L"重置 " + timestamp(q.reset) : L"重置时间未提供", x, y + RESET_ROW, width,
-         18, TypeSize::caption, colors.muted);
-    text(g, q.reset ? duration(q.reset - std::time(nullptr)) : L"—", x, y + RESET_ROW + 18,
-         width, 18, TypeSize::caption, colors.muted);
-}
-float overviewActivityTop() {
-    const auto count = snap.quota.windows.size();
-    return QUOTA_TOP + (count == 0 ? 100 : ((count + 1) / 2) * QUOTA_STEP) + 20;
-}
-float agySectionTop() {
-    return overviewActivityTop() + 94 + (snap.quota.limitReached ? 28 : 0) + 20;
-}
 std::wstring agyStatus() {
     if (!settings.online)
         return L"本地模式 · 已暂停 AGY 额度查询";
@@ -270,69 +473,197 @@ std::wstring agyStatus() {
         return L"采样 " + timestamp(agy.quota.observed);
     return L"正在读取 AGY 额度…";
 }
-float drawOverview(Graphics &g, float w) {
-    // Three peer sections on one surface: account, quota, and local activity.
-    float y = SUMMARY_TOP;
-    text(g, wide(snap.account.empty() ? "未连接账户" : snap.account), 24, y, w - 192,
-         24, TypeSize::body, colors.text);
-    const auto state = demo                           ? L"演示数据"
-                       : busy                         ? L"正在刷新"
-                       : snap.cached                  ? L"在线缓存"
-                       : snap.quota.source == "local" ? L"本地快照"
-                       : snap.online                  ? L"已连接"
-                                                      : L"未连接";
-    text(g, state, w - 144, y, 120, 24, TypeSize::caption,
-         snap.cached ? colors.warning : colors.muted, false, StringAlignmentFar);
-    const auto credits = snap.quota.unlimited ? L"∞" : snap.quota.creditBalance.empty()
-                                                        ? L"—" : wide(snap.quota.creditBalance);
-    const auto plan = wide(snap.quota.plan.empty() ? "订阅未提供" : snap.quota.plan);
-    text(g, plan + L"  ·  " + credits + L" Credits", 24, y + 26, w - 48, 20, TypeSize::caption, colors.muted);
-    section(g, L"账户额度", QUOTA_TOP - 30, w);
-    text(g, L"采样 " + timestamp(snap.quota.observed), w - 194, QUOTA_TOP - 28, 170, 20, TypeSize::caption,
-         colors.muted, false, StringAlignmentFar);
-    if (snap.quota.windows.empty()) {
-        drawGlyph(g, Glyph::Cloud, 24, QUOTA_TOP + 12, 18, colors.muted);
-        text(g, L"暂无额度数据", 52, QUOTA_TOP + 6, w - 76, 26, TypeSize::body, colors.text);
-        text(g, wide(snap.status), 24, QUOTA_TOP + 40, w - 48, 44, TypeSize::body, colors.muted, false,
-             StringAlignmentNear, true);
-    } else {
-        for (size_t i = 0; i < snap.quota.windows.size(); ++i)
-            drawQuota(g, snap.quota.windows[i], quotaBounds(i, w));
+
+// ---------------------------------------------------------------- pages
+enum class Pass { Surface, Ink };
+void sectionLabel(Graphics &g, const std::wstring &title, float y, float w, const std::wstring &aside = {},
+                  Color asideColor = Color()) {
+    text(g, title, PAD + 4, y + 6, w * .45f, 18, TypeSize::heading, colors.secondary, Weight::Semibold);
+    if (!aside.empty())
+        text(g, aside, w * .35f, y + 6, w * .65f - PAD - 4, 18, TypeSize::caption, asideColor, Weight::Regular,
+             StringAlignmentFar);
+}
+RectF quotaBounds(size_t index, float width, float top = QUOTA_TOP, size_t count = 2) {
+    if (count == 1)
+        return RectF(PAD, top, width - 2 * PAD, QUOTA_HEIGHT);
+    const float columnWidth = (width - 2 * PAD - GAP) / 2;
+    return RectF(PAD + static_cast<float>(index % 2) * (columnWidth + GAP),
+                 top + static_cast<float>(index / 2) * QUOTA_STEP, columnWidth, QUOTA_HEIGHT);
+}
+float groupHeight(const Quota &q) {
+    return q.windows.empty() ? EMPTY_HEIGHT + GAP : static_cast<float>((q.windows.size() + 1) / 2) * QUOTA_STEP;
+}
+float agySectionTop() {
+    return QUOTA_TOP + groupHeight(snap.quota) + LABEL_H + TOKEN_HEIGHT + GAP;
+}
+Color usageTone(double used) {
+    return used > 90 ? colors.critical : used > 80 ? colors.warning : colors.text;
+}
+void drawQuota(Graphics &g, const Window &q, const RectF &r) {
+    const float x = r.X + 14, width = r.Width - 28;
+    text(g, windowName(q), x, r.Y + 12, width, 18, TypeSize::label, colors.secondary);
+    const auto value = percent(q.used);
+    const Color tone = q.valid() ? usageTone(q.used) : colors.tertiary;
+    text(g, value, x, r.Y + 31, width, 32, TypeSize::quota, tone, Weight::Semibold);
+    if (q.valid()) {
+        const float valueWidth = measure(g, value, TypeSize::quota, Weight::Semibold);
+        text(g, L"已用", x + valueWidth + 5, r.Y + 41, 48, 18, TypeSize::caption, colors.tertiary);
     }
-    y = overviewActivityTop();
-    section(g, L"本机 Token", y, w);
-    const float columnWidth = (w - 48) / 3;
-    const std::array<std::pair<std::wstring, int64_t>, 3> totals{{{L"今天", snap.activity.today.total},
-                                                               {L"7 天", snap.activity.week.total},
-                                                               {L"30 天", snap.activity.month.total}}};
+    RectF bar(x, r.Y + 68, width, 6);
+    rounded(g, bar, 3, colors.track);
+    if (q.valid() && q.used > 0) {
+        RectF fill(bar.X, bar.Y, std::max(6.f, width * static_cast<float>(std::min(q.used, 100.) / 100)), bar.Height);
+        if (q.used > 80)
+            rounded(g, fill, 3, tone);
+        else
+            gradientRounded(g, fill, 3, colors.accent, colors.accentEnd, false);
+        rounded(g, RectF(fill.X + 1, fill.Y + .5f, std::max(0.f, fill.Width - 2), 2.f), 1.f,
+                Color(colors.dark ? 70 : 95, 255, 255, 255));
+    }
+    const float row = r.Y + RESET_ROW;
+    if (q.reset) {
+        const auto remain = q.reset - std::time(nullptr);
+        drawGlyph(g, Glyph::Clock, x, row + 2, 12, colors.tertiary);
+        text(g, remain > 0 ? duration(remain) : L"即将重置", x + 17, row, width * .6f - 17, 16, TypeSize::caption,
+             colors.secondary);
+        text(g, timestamp(q.reset), x + width * .5f, row, width * .5f, 16, TypeSize::caption, colors.tertiary,
+             Weight::Regular, StringAlignmentFar);
+    } else
+        text(g, L"—", x, row, width, 16, TypeSize::caption, colors.tertiary);
+}
+void drawEmpty(Graphics &g, const RectF &r, const std::wstring &message) {
+    drawGlyph(g, Glyph::Cloud, r.X + 16, r.Y + (r.Height - 18) / 2, 18, colors.tertiary);
+    text(g, message.empty() ? L"—" : message, r.X + 46, r.Y + 10, r.Width - 60, r.Height - 20, TypeSize::label,
+         colors.secondary, Weight::Regular, StringAlignmentNear, true);
+}
+float drawQuotaGroup(Graphics &g, const Quota &quota, float top, float w, Pass pass, const std::wstring &empty) {
+    if (quota.windows.empty()) {
+        RectF r(PAD, top, w - 2 * PAD, EMPTY_HEIGHT);
+        pass == Pass::Surface ? glassPanel(g, r) : drawEmpty(g, r, empty);
+    }
+    for (size_t i = 0; i < quota.windows.size(); ++i) {
+        const auto r = quotaBounds(i, w, top, quota.windows.size());
+        pass == Pass::Surface ? glassPanel(g, r) : drawQuota(g, quota.windows[i], r);
+    }
+    return top + groupHeight(quota);
+}
+struct Badge {
+    std::wstring label;
+    Color tone;
+};
+Badge connectionBadge() {
+    if (demo)
+        return {L"演示", colors.accent};
+    if (busy)
+        return {L"同步中", colors.accent};
+    if (snap.quota.limitReached)
+        return {L"已达上限", colors.critical};
+    if (snap.cached || snap.quota.source == "local")
+        return {snap.quota.source == "local" ? L"本地快照" : L"缓存", colors.warning};
+    if (snap.online)
+        return {L"已连接", colors.success};
+    return {L"未连接", colors.tertiary};
+}
+void drawAccount(Graphics &g, const RectF &r) {
+    const float avatar = 40, ax = r.X + 14, ay = r.Y + (r.Height - avatar) / 2;
+    {
+        GraphicsPath circle;
+        circle.AddEllipse(ax, ay, avatar, avatar);
+        LinearGradientBrush fill(PointF(ax, ay), PointF(ax + avatar, ay + avatar), alpha(colors.accent, 255),
+                                 alpha(colors.accentEnd, 255));
+        g.FillPath(&fill, &circle);
+    }
+    const auto account = wide(snap.account);
+    if (!account.empty() && std::iswalnum(account[0]))
+        text(g, std::wstring(1, static_cast<wchar_t>(std::towupper(account[0]))), ax, ay, avatar, avatar,
+             TypeSize::avatar, Color(255, 255, 255), Weight::Semibold, StringAlignmentCenter);
+    else
+        drawGlyph(g, Glyph::User, ax + 10, ay + 10, 20, Color(255, 255, 255));
+    const auto badge = connectionBadge();
+    const float labelWidth = measure(g, badge.label, TypeSize::caption, Weight::Semibold);
+    RectF pill(r.GetRight() - 14 - (labelWidth + 28), r.Y + (r.Height - 24) / 2, labelWidth + 28, 24);
+    rounded(g, pill, 12, alpha(badge.tone, colors.dark ? 44 : 30));
+    {
+        SolidBrush dot(badge.tone);
+        g.FillEllipse(&dot, pill.X + 10, pill.Y + 9, 6.f, 6.f);
+    }
+    text(g, badge.label, pill.X + 20, pill.Y, labelWidth + 4, pill.Height, TypeSize::caption,
+         badge.tone.GetValue() == colors.tertiary.GetValue() ? colors.secondary : badge.tone, Weight::Semibold);
+    const float textX = ax + avatar + 12, textWidth = pill.X - textX - 10;
+    text(g, account.empty() ? L"未连接账户" : account, textX, r.Y + 14, textWidth, 20, 14.f, colors.text,
+         Weight::Semibold);
+    std::wstring plan = wide(snap.quota.plan);
+    if (!plan.empty())
+        plan[0] = static_cast<wchar_t>(std::towupper(plan[0]));
+    std::wstring credits = snap.quota.unlimited ? L"∞ Credits"
+                           : snap.quota.creditBalance.empty() ? L""
+                                                              : wide(snap.quota.creditBalance) + L" Credits";
+    std::wstring line = plan.empty() ? credits : credits.empty() ? plan : plan + L"  ·  " + credits;
+    text(g, line.empty() ? L"—" : line, textX, r.Y + 35, textWidth, 18, TypeSize::caption, colors.secondary);
+}
+void drawTokens(Graphics &g, const RectF &r) {
+    const float column = (r.Width - 28) / 3;
+    const std::array<std::pair<const wchar_t *, int64_t>, 3> totals{{{L"今天", snap.activity.today.total},
+                                                                     {L"7 天", snap.activity.week.total},
+                                                                     {L"30 天", snap.activity.month.total}}};
     for (size_t i = 0; i < totals.size(); ++i) {
-        const float x = 24 + static_cast<float>(i) * columnWidth;
-        text(g, totals[i].first, x, y + 32, columnWidth - 16, 18, TypeSize::caption, colors.muted);
-        fittedNumber(g, shortCount(totals[i].second), x, y + 52, columnWidth - 16, 30);
-    }
-    y += 94;
-    if (snap.quota.limitReached) {
-        text(g, L"额度已达上限", 24, y, w - 48, 24, TypeSize::body, colors.warning);
-        y += 28;
-    }
-    if (!agy.exe.empty()) {
-        y = agySectionTop();
-        section(g, L"AGY 额度", y, w);
-        text(g, agyStatus(), 24, y + 32, w - 48, 22, TypeSize::caption,
-             agy.error.empty() || !settings.online ? colors.muted : colors.warning);
-        y += 62;
-        if (settings.online) {
-            for (size_t i = 0; i < agy.quota.windows.size(); ++i)
-                drawQuota(g, agy.quota.windows[i], quotaBounds(i, w, y));
-            y += ((agy.quota.windows.size() + 1) / 2) * QUOTA_STEP;
+        float x = r.X + 14 + static_cast<float>(i) * column;
+        if (i) {
+            hairline(g, x, r.Y + 16, x + 1, r.GetBottom() - 16, colors.separator);
+            x += 14;
         }
+        text(g, totals[i].first, x, r.Y + 12, column - 16, 16, TypeSize::caption, colors.secondary);
+        fittedText(g, shortCount(totals[i].second), x, r.Y + 30, column - 16, 28, TypeSize::metric, colors.text);
     }
-    return y;
+}
+std::wstring emptyQuotaLabel() {
+    if (busy)
+        return L"同步中";
+    if (!settings.online)
+        return L"离线模式";
+    if (snap.authSource == "API Key 模式")
+        return L"API Key";
+    if (snap.account.empty())
+        return L"未登录";
+    return L"无额度数据";
+}
+std::pair<std::wstring, Color> agyAside() {
+    if (!settings.online)
+        return {L"已暂停", colors.tertiary};
+    if (!agy.error.empty())
+        return {L"未连接", colors.warning};
+    if (agy.busy && !agy.quota.usable())
+        return {L"同步中", colors.tertiary};
+    return {L"", colors.tertiary};
+}
+float drawOverview(Graphics &g, float w, Pass pass) {
+    const bool ink = pass == Pass::Ink;
+    const float cw = w - 2 * PAD;
+    RectF account(PAD, SUMMARY_TOP, cw, SUMMARY_HEIGHT);
+    ink ? drawAccount(g, account) : glassPanel(g, account);
+    if (ink)
+        sectionLabel(g, L"Codex", QUOTA_TOP - LABEL_H, w);
+    float y = drawQuotaGroup(g, snap.quota, QUOTA_TOP, w, pass, emptyQuotaLabel());
+    if (ink)
+        sectionLabel(g, L"本机 Token", y, w);
+    y += LABEL_H;
+    RectF tokens(PAD, y, cw, TOKEN_HEIGHT);
+    ink ? drawTokens(g, tokens) : glassPanel(g, tokens);
+    y = tokens.GetBottom() + GAP;
+    if (!agy.exe.empty()) {
+        if (ink) {
+            const auto [aside, tone] = agyAside();
+            sectionLabel(g, L"AGY", y, w, aside, tone);
+        }
+        y += LABEL_H;
+        if (settings.online)
+            y = drawQuotaGroup(g, agy.quota, y, w, pass, agy.busy ? L"同步中" : L"无额度数据");
+    }
+    return y - GAP + BOTTOM_PAD;
 }
 int pageCapacity() {
-    auto [w, h] = sizeDip();
-    (void)w;
-    return std::max(1, static_cast<int>((h - FOOTER - BODY_TOP - 84) / 56));
+    const float h = sizeDip().second;
+    return std::max(1, static_cast<int>((h - LIST_TOP - BOTTOM_PAD - PAGER - 8) / LIST_ROW));
 }
 int activityItemCount() {
     return activityView == 1 ? static_cast<int>(snap.activity.models.size())
@@ -341,50 +672,10 @@ int activityItemCount() {
 int pageCount() {
     return std::max(1, (activityItemCount() + pageCapacity() - 1) / pageCapacity());
 }
-float drawActivity(Graphics &g, float w) {
-    const auto [unused, h] = sizeDip();
-    (void)unused;
-    float y = BODY_TOP + 8;
-    section(g, activityView == 0 ? L"用量 · 本机" : activityView == 1 ? L"模型 · 30 天" : L"最近会话", y, w);
-    y += 38;
-    if (activityView != 0) {
-        activityPage = std::clamp(activityPage, 0, pageCount() - 1);
-        int first = activityPage * pageCapacity(),
-            last = std::min(activityItemCount(), first + pageCapacity());
-        std::vector<std::pair<std::string, Tokens>> models(snap.activity.models.begin(),
-                                                           snap.activity.models.end());
-        std::sort(models.begin(), models.end(),
-                  [](auto &a, auto &b) { return a.second.total > b.second.total; });
-        if (first == last) {
-            text(g, L"暂无记录", 40, y, w - 80, 44, TypeSize::body, colors.muted);
-        }
-        for (int i = first; i < last; ++i) {
-            if (i > first)
-                divider(g, y - 4, w);
-            if (activityView == 1) {
-                drawGlyph(g, Glyph::Models, 40, y + 14, 20, colors.muted);
-                text(g, wide(models[i].first), 72, y + 8, w - 242, 32, TypeSize::body, colors.text);
-                text(g, shortCount(models[i].second.total), w - 176, y + 8, 134, 32, TypeSize::listValue,
-                     colors.text, false, StringAlignmentFar);
-            } else {
-                const auto &item = snap.activity.recent[i];
-                text(g, wide(item.model), 40, y + 3, w - 218, 23, TypeSize::body, colors.text);
-                text(g, timestamp(item.last) + L"  ·  " + wide(item.id.substr(0, 8)), 40, y + 24, w - 218, 18,
-                     TypeSize::caption, colors.muted);
-                text(g, shortCount(item.total.total), w - 172, y + 8, 130, 32, TypeSize::listValue,
-                     colors.text, false, StringAlignmentFar);
-            }
-            y += 56;
-        }
-        if (pageCount() > 1)
-            text(g, std::to_wstring(activityPage + 1) + L" / " + std::to_wstring(pageCount()), w / 2 - 40,
-                 h - FOOTER - 31, 80, 26, TypeSize::caption, colors.muted, false, StringAlignmentCenter);
-        return h - FOOTER - 4;
-    }
-    float chartHeight = std::clamp(h - FOOTER - y - 246, 84.f, 138.f);
+void drawChart(Graphics &g, const RectF &r) {
     std::array<int64_t, 7> totals{};
     std::array<std::string, 7> days{};
-    int64_t peak = 1;
+    int64_t peak = 1, sum = 0;
     for (int i = 0; i < 7; ++i) {
         auto tm = localTime(std::time(nullptr));
         tm.tm_mday -= 6 - i;
@@ -393,44 +684,274 @@ float drawActivity(Graphics &g, float w) {
         auto it = snap.activity.daily.find(days[i]);
         totals[i] = it == snap.activity.daily.end() ? 0 : it->second.total;
         peak = std::max(peak, totals[i]);
+        sum += totals[i];
     }
-    float col = (w - 84) / 7, baseline = y + chartHeight - 29, barMax = chartHeight - 61;
+    text(g, L"近 7 天", r.X + 14, r.Y + 12, r.Width * .5f, 18, TypeSize::label, colors.secondary);
+    text(g, shortCount(sum), r.X + r.Width * .4f, r.Y + 12, r.Width * .6f - 14, 18, TypeSize::body, colors.text,
+         Weight::Semibold, StringAlignmentFar);
+    const float left = r.X + 10, column = (r.Width - 20) / 7;
+    const float labelY = r.GetBottom() - 26, base = labelY - 4, top = r.Y + 58, maxHeight = base - top;
+    const float barWidth = std::min(20.f, column * .42f);
     for (int i = 0; i < 7; ++i) {
-        float x = 42 + i * col, bh = static_cast<float>(totals[i]) * barMax / static_cast<float>(peak);
-        text(g, shortCount(totals[i]), x, y + 7, col, 20, TypeSize::caption, colors.muted, false,
-             StringAlignmentCenter);
-        rounded(g, RectF(x + col * .28f, baseline - std::max(3.f, bh), col * .44f, std::max(3.f, bh)), 3,
-                i == 6 ? colors.accent : colors.chart);
-        text(g, wide(days[i].substr(5)), x, baseline + 6, col, 19, TypeSize::caption, colors.muted, false,
+        const float x = left + static_cast<float>(i) * column;
+        const float height =
+            totals[i] ? std::max(4.f, static_cast<float>(totals[i]) * maxHeight / static_cast<float>(peak)) : 3.f;
+        RectF bar(x + (column - barWidth) / 2, base - height, barWidth, height);
+        const float radius = std::min(6.f, barWidth / 2);
+        if (i == 6 && totals[i])
+            gradientRounded(g, bar, radius, colors.accentEnd, colors.accent, true);
+        else
+            rounded(g, bar, std::min(radius, height / 2), totals[i] ? alpha(colors.accent, colors.dark ? 84 : 64)
+                                                                    : colors.track);
+        if (totals[i])
+            text(g, shortCount(totals[i]), x, bar.Y - 18, column, 16, 10.5f, i == 6 ? colors.text : colors.tertiary,
+                 Weight::Regular, StringAlignmentCenter);
+        text(g, i == 6 ? L"今天" : wide(days[i].substr(5)), x, labelY, column, 18, TypeSize::caption,
+             i == 6 ? colors.text : colors.tertiary, i == 6 ? Weight::Semibold : Weight::Regular,
              StringAlignmentCenter);
     }
-    y += chartHeight + 14;
-    section(g, L"今日 Token", y, w);
-    y += 28;
-    label(g, L"输入", count(snap.activity.today.input), y + 8, w, colors.text);
-    label(g, L"    缓存输入", count(snap.activity.today.cached), y + 34, w, colors.muted);
-    label(g, L"输出", count(snap.activity.today.output), y + 60, w, colors.text);
-    label(g, L"    推理输出", count(snap.activity.today.reasoning), y + 86, w, colors.muted);
-    label(g, L"合计", count(snap.activity.today.total), y + 124, w, colors.text);
-    y += 172;
-    drawGlyph(g, Glyph::Folder, 30, y + 3, 16, colors.muted);
-    text(g, std::to_wstring(snap.activity.files), 53, y, w / 4, 22, TypeSize::caption, colors.muted);
-    drawGlyph(g, Glyph::Session, w / 3, y + 3, 16, colors.muted);
-    text(g, std::to_wstring(snap.activity.sessions), w / 3 + 23, y, w / 4, 22, TypeSize::caption, colors.muted);
-    if (snap.activity.partial || snap.activity.malformed) {
-        drawGlyph(g, Glyph::Warning, w - 144, y + 3, 16, colors.warning);
-        text(g, snap.activity.partial ? L"索引中" : std::to_wstring(snap.activity.malformed), w - 121, y, 96,
-             22, TypeSize::caption, colors.warning, false, StringAlignmentFar);
+}
+void drawToday(Graphics &g, const RectF &r) {
+    struct Row {
+        const wchar_t *name;
+        int64_t value;
+        bool child;
+    };
+    const Row rows[] = {{L"输入", snap.activity.today.input, false},
+                        {L"缓存输入", snap.activity.today.cached, true},
+                        {L"输出", snap.activity.today.output, false},
+                        {L"推理输出", snap.activity.today.reasoning, true}};
+    float y = r.Y + 8;
+    for (const auto &row : rows) {
+        const float indent = row.child ? 14.f : 0.f;
+        if (row.child)
+            hairline(g, r.X + 18, y + 7, r.X + 19, y + 19, colors.separator);
+        text(g, row.name, r.X + 14 + indent, y, r.Width * .5f, 26, row.child ? TypeSize::label : TypeSize::body,
+             row.child ? colors.secondary : colors.text);
+        text(g, count(row.value), r.X + r.Width * .4f, y, r.Width * .6f - 14, 26,
+             row.child ? TypeSize::label : TypeSize::body, row.child ? colors.secondary : colors.text,
+             Weight::Regular, StringAlignmentFar);
+        y += 26;
     }
-    return y + 30;
+    hairline(g, r.X + 14, y + 4, r.GetRight() - 14, y + 5, colors.separator);
+    y += 9;
+    text(g, L"合计", r.X + 14, y, r.Width * .5f, 26, TypeSize::body, colors.text, Weight::Semibold);
+    text(g, count(snap.activity.today.total), r.X + r.Width * .4f, y, r.Width * .6f - 14, 26, TypeSize::body,
+         colors.text, Weight::Semibold, StringAlignmentFar);
+}
+float drawTrend(Graphics &g, float w, float y, Pass pass) {
+    const bool ink = pass == Pass::Ink;
+    const float cw = w - 2 * PAD;
+    RectF chart(PAD, y, cw, CHART_HEIGHT);
+    ink ? drawChart(g, chart) : glassPanel(g, chart);
+    y = chart.GetBottom() + GAP;
+    if (ink)
+        sectionLabel(g, L"今天", y, w);
+    y += LABEL_H;
+    RectF today(PAD, y, cw, TODAY_HEIGHT);
+    ink ? drawToday(g, today) : glassPanel(g, today);
+    y = today.GetBottom() + 10;
+    if (ink) {
+        const auto summary = L"文件 " + std::to_wstring(snap.activity.files) + L"   ·   会话 " +
+                             std::to_wstring(snap.activity.sessions);
+        text(g, summary, PAD + 4, y, cw * .7f, 18, TypeSize::caption, colors.tertiary);
+        if (snap.activity.partial || snap.activity.malformed) {
+            const auto note = snap.activity.partial ? std::wstring(L"索引中")
+                                                    : L"异常 " + std::to_wstring(snap.activity.malformed);
+            text(g, note, PAD + cw * .5f, y, cw * .5f - 4, 18, TypeSize::caption, colors.warning, Weight::Regular,
+                 StringAlignmentFar);
+        }
+    }
+    return y + 18 + BOTTOM_PAD;
+}
+float drawList(Graphics &g, float w, float h, float y, Pass pass) {
+    const bool ink = pass == Pass::Ink;
+    const float cw = w - 2 * PAD;
+    activityPage = std::clamp(activityPage, 0, pageCount() - 1);
+    const int first = activityPage * pageCapacity(), last = std::min(activityItemCount(), first + pageCapacity());
+    if (first >= last) {
+        RectF empty(PAD, y, cw, 120);
+        if (!ink)
+            glassPanel(g, empty);
+        else {
+            drawGlyph(g, activityView == 1 ? Glyph::Models : Glyph::Session, w / 2 - 11, y + 34, 22, colors.tertiary);
+            text(g, L"暂无记录", PAD, y + 64, cw, 22, TypeSize::label, colors.tertiary, Weight::Regular,
+                 StringAlignmentCenter);
+        }
+        return h;
+    }
+    RectF card(PAD, y, cw, static_cast<float>(last - first) * LIST_ROW + 8);
+    if (!ink) {
+        glassPanel(g, card);
+        for (int i = first + 1; i < last; ++i) {
+            const float line = card.Y + 4 + static_cast<float>(i - first) * LIST_ROW;
+            hairline(g, card.X + 14, line, card.GetRight() - 14, line + 1, colors.separator);
+        }
+        return h;
+    }
+    std::vector<std::pair<std::string, Tokens>> models(snap.activity.models.begin(), snap.activity.models.end());
+    std::sort(models.begin(), models.end(), [](auto &a, auto &b) { return a.second.total > b.second.total; });
+    int64_t modelSum = 0, modelPeak = 1;
+    for (const auto &m : models) {
+        modelSum += m.second.total;
+        modelPeak = std::max(modelPeak, m.second.total);
+    }
+    const float x = card.X + 14, valueWidth = 104, nameWidth = cw - 28 - valueWidth - 8;
+    for (int i = first; i < last; ++i) {
+        const float ry = card.Y + 4 + static_cast<float>(i - first) * LIST_ROW;
+        if (activityView == 1) {
+            const auto &model = models[i];
+            text(g, wide(model.first), x, ry + 8, nameWidth, 20, TypeSize::body, colors.text);
+            RectF bar(x, ry + 34, nameWidth, 4);
+            rounded(g, bar, 2, colors.track);
+            if (model.second.total > 0)
+                gradientRounded(g,
+                                RectF(bar.X, bar.Y,
+                                      std::max(4.f, bar.Width * static_cast<float>(model.second.total) /
+                                                        static_cast<float>(modelPeak)),
+                                      bar.Height),
+                                2, colors.accent, colors.accentEnd, false);
+            text(g, shortCount(model.second.total), card.GetRight() - 14 - valueWidth, ry + 8, valueWidth, 20,
+                 TypeSize::listValue, colors.text, Weight::Semibold, StringAlignmentFar);
+            const double share = modelSum ? static_cast<double>(model.second.total) * 100 / modelSum : 0;
+            text(g, percent(share, 1), card.GetRight() - 14 - valueWidth, ry + 28, valueWidth, 16, TypeSize::caption,
+                 colors.tertiary, Weight::Regular, StringAlignmentFar);
+        } else {
+            const auto &item = snap.activity.recent[i];
+            text(g, wide(item.model), x, ry + 8, nameWidth, 20, TypeSize::body, colors.text);
+            text(g, timestamp(item.last) + L"  ·  " + wide(item.id.substr(0, 8)), x, ry + 28, nameWidth, 16,
+                 TypeSize::caption, colors.tertiary);
+            text(g, shortCount(item.total.total), card.GetRight() - 14 - valueWidth, ry + 16, valueWidth, 20,
+                 TypeSize::listValue, colors.text, Weight::Semibold, StringAlignmentFar);
+        }
+    }
+    if (pageCount() > 1)
+        text(g, std::to_wstring(activityPage + 1) + L" / " + std::to_wstring(pageCount()), w / 2 - 40,
+             h - BOTTOM_PAD - ACTION, 80, ACTION, TypeSize::caption, colors.secondary, Weight::Regular,
+             StringAlignmentCenter);
+    return h;
+}
+float drawActivity(Graphics &g, float w, float h, Pass pass) {
+    if (pass == Pass::Surface)
+        segmentTrack(g, RectF(PAD, SEGMENT_TOP, SEGMENT_WIDTH * 3, SEGMENT_HEIGHT), 9);
+    return activityView == 0 ? drawTrend(g, w, LIST_TOP, pass) : drawList(g, w, h, LIST_TOP, pass);
 }
 bool autostart() {
     return demo ? settings.autostart : autostartRegistered();
 }
-
 std::wstring themeLabel() {
     return settings.theme == 0 ? L"跟随系统" : settings.theme == 1 ? L"浅色" : L"深色";
 }
+float drawSettings(Graphics &g, float w, Pass pass) {
+    const bool ink = pass == Pass::Ink;
+    const float cw = w - 2 * PAD;
+    RectF rows(PAD, SEGMENT_TOP, cw, SETTING_ROW * SETTING_COUNT);
+    if (!ink) {
+        glassPanel(g, rows);
+        for (int i = 1; i < SETTING_COUNT; ++i) {
+            const float line = rows.Y + static_cast<float>(i * SETTING_ROW);
+            hairline(g, rows.X + 54, line, rows.GetRight() - 14, line + 1, colors.separator);
+        }
+    }
+    if (ink)
+        sectionLabel(g, L"数据目录", DIR_TOP - LABEL_H, w);
+    RectF dir(PAD, DIR_TOP, cw, DIR_HEIGHT);
+    if (!ink)
+        glassPanel(g, dir);
+    else {
+        const auto home = settings.home.empty() ? defaultHome() : fs::path(settings.home);
+        const float width = cw - 28 - 2 * ACTION - 14;
+        text(g, home.wstring(), dir.X + 14, dir.Y + 13, width, 18, TypeSize::label, colors.text, Weight::Regular,
+             StringAlignmentNear, false, StringTrimmingEllipsisPath);
+        text(g, demo ? L"演示数据" : wide(snap.authSource.empty() ? "未连接" : snap.authSource), dir.X + 14,
+             dir.Y + 34, width, 16, TypeSize::caption, colors.tertiary, Weight::Regular, StringAlignmentNear, false,
+             StringTrimmingEllipsisPath);
+    }
+    const float y = dir.GetBottom() + 14;
+    if (ink)
+        text(g, std::wstring(L"Codex Pulse ") + APP_VERSION, PAD, y, cw, 18, TypeSize::caption, colors.tertiary,
+             Weight::Regular, StringAlignmentCenter);
+    return y + 18 + BOTTOM_PAD;
+}
+float drawPage(Graphics &g, float w, float h, Pass pass) {
+    auto state = g.Save();
+    g.SetClip(RectF(0, BODY_TOP, w, std::max(1.f, h - BODY_TOP)), CombineModeIntersect);
+    g.TranslateTransform(0, static_cast<float>(-scrollY));
+    const float end = tab == 0 ? drawOverview(g, w, pass) : tab == 1 ? drawActivity(g, w, h, pass)
+                                                                     : drawSettings(g, w, pass);
+    g.Restore(state);
+    return end;
+}
+void drawSurfaces(Graphics &g, float w, float h) {
+    drawBackdrop(g, w, h);
+    segmentTrack(g, RectF(PAD, NAV_TOP, w - 2 * PAD, NAV_HEIGHT), 10);
+    drawPage(g, w, h, Pass::Surface);
+}
+void drawHeader(Graphics &g, float w) {
+    brandMark(g, 16, 10, 20);
+    text(g, L"Codex Pulse", 44, 0, std::max(0.f, w - 330), TITLE_HEIGHT, TypeSize::title, colors.text,
+         Weight::Semibold);
+}
+bool scrollThumb(RectF &thumb) {
+    const int limit = maxScroll();
+    if (limit <= 0)
+        return false;
+    const auto [w, h] = sizeDip();
+    const float track = h - BODY_TOP - 8;
+    const float size = std::max(32.f, track * (h - BODY_TOP) / std::max(1.f, contentHeight - float(BODY_TOP)));
+    const float width = scrollHover || scrollDrag ? 6.f : 4.f;
+    thumb = RectF(w - 6 - width, BODY_TOP + 4 + (track - size) * scrollY / limit, width, size);
+    return true;
+}
+void drawScrollbar(Graphics &g) {
+    RectF thumb;
+    if (scrollThumb(thumb))
+        rounded(g, thumb, thumb.Width / 2, alpha(colors.text, scrollHover || scrollDrag ? 120 : 60));
+}
+void prepare(Graphics &g) {
+    g.Clear(Color(0, 0, 0, 0));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    // Grayscale antialiasing composes correctly over the live translucent backdrop.
+    g.SetTextRenderingHint(backdrop ? TextRenderingHintAntiAliasGridFit : TextRenderingHintClearTypeGridFit);
+    g.ScaleTransform(dpiScale, dpiScale);
+}
+// A 32-bit premultiplied DIB keeps per-pixel alpha intact for DWM composition.
+struct Canvas {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    void *bits = nullptr;
+    Canvas(HDC reference, int width, int height) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof info.bmiHeader;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        bitmap = CreateDIBSection(reference, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        dc = CreateCompatibleDC(reference);
+        if (bitmap && dc)
+            previous = SelectObject(dc, bitmap);
+    }
+    ~Canvas() {
+        if (dc) {
+            if (previous)
+                SelectObject(dc, previous);
+            DeleteDC(dc);
+        }
+        if (bitmap)
+            DeleteObject(bitmap);
+    }
+    Canvas(const Canvas &) = delete;
+    Canvas &operator=(const Canvas &) = delete;
+    bool ok() const {
+        return dc && bitmap && bits;
+    }
+};
+
+// ---------------------------------------------------------------- controls
 void setText(int id, const std::wstring &s) {
     auto it = controls.find(id);
     if (it == controls.end())
@@ -442,31 +963,19 @@ void setText(int id, const std::wstring &s) {
 }
 void updateControlText() {
     setText(ID_THEME, L"外观：" + themeLabel());
-    setText(ID_INTERVAL, L"刷新：" + std::to_wstring(settings.interval / 60) + L" 分钟");
-    setText(ID_ONLINE, settings.online ? L"在线额度：已开启" : L"在线额度：已关闭");
+    setText(ID_INTERVAL, L"刷新频率：" + std::to_wstring(settings.interval / 60) + L" 分钟");
+    setText(ID_ONLINE, settings.online ? L"在线额度：开" : L"在线额度：关");
     setText(ID_TRAY, settings.tray ? L"最小化到托盘：开" : L"最小化到托盘：关");
-    setText(ID_NOTIFY, settings.notify ? L"额度提醒：已开启" : L"额度提醒：已关闭");
-    setText(ID_AUTOSTART, autostart() ? L"开机启动：已开启" : L"开机启动：已关闭");
+    setText(ID_NOTIFY, settings.notify ? L"额度提醒：开" : L"额度提醒：关");
+    setText(ID_AUTOSTART, autostart() ? L"开机启动：开" : L"开机启动：关");
     setText(ID_REFRESH, busy ? L"正在刷新…" : L"刷新   F5");
+    setText(ID_APPEARANCE, effectiveDark() ? L"浅色模式" : L"深色模式");
 }
-float drawSettings(Graphics &g, float w) {
-    section(g, L"偏好设置", BODY_TOP + 8, w);
-    divider(g, BODY_TOP + 256, w);
-    section(g, L"数据目录", BODY_TOP + 264, w);
-    auto home = settings.home.empty() ? defaultHome() : fs::path(settings.home);
-    text(g, home.wstring(), 24, BODY_TOP + 292, w - 132, 38, TypeSize::body, colors.text, false,
-         StringAlignmentNear, true);
-    drawGlyph(g, Glyph::Cloud, 24, BODY_TOP + 340, 16, colors.muted);
-    text(g, demo ? L"演示数据" : wide(snap.authSource.empty() ? "未连接" : snap.authSource),
-         48, BODY_TOP + 334, w - 72, 28, TypeSize::caption, colors.muted);
-    return BODY_TOP + 368;
+bool iconControl(int id) {
+    return id == ID_REFRESH || id == ID_COPY || id == ID_MORE || id == ID_APPEARANCE || id == ID_HOME ||
+           id == ID_RESET_HOME || id == ID_PREV || id == ID_NEXT || id >= ID_MINIMIZE;
 }
 std::wstring controlTip(int id) {
-    if (id == ID_STATUS)
-        return statusLabel() + L"\n" + sourceLabel() + L"\n" + timestamp(snap.quota.observed) +
-               L"\n点击查看详情";
-    if (id == ID_ABOUT)
-        return L"关于与说明 · 1.0.14";
     wchar_t label[256]{};
     auto it = controls.find(id);
     if (it != controls.end())
@@ -482,18 +991,30 @@ std::wstring controlTip(int id) {
         result += L" · Ctrl+C";
     return result;
 }
+float themeSegmentLeft(float width) {
+    return width - 14 - 90;
+}
 LRESULT CALLBACK buttonProc(HWND h, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     const int id = GetDlgCtrlID(h);
     if (message == WM_MOUSEMOVE && hoveredControl != id) {
+        const int previous = hoveredControl;
         hoveredControl = id;
         TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, h, 0};
         TrackMouseEvent(&track);
         InvalidateRect(h, nullptr, FALSE);
+        if (previous && controls.count(previous))
+            InvalidateRect(controls[previous], nullptr, FALSE);
     }
     if (message == WM_MOUSELEAVE) {
         if (hoveredControl == id)
             hoveredControl = 0;
         InvalidateRect(h, nullptr, FALSE);
+    }
+    if (message == WM_LBUTTONDOWN && id == ID_THEME) {
+        RECT client{};
+        GetClientRect(h, &client);
+        const float x = GET_X_LPARAM(lp) / dpiScale, left = themeSegmentLeft(client.right / dpiScale);
+        themePick = x >= left ? std::clamp(static_cast<int>((x - left) / 30), 0, 2) : -1;
     }
     if (message == WM_SETCURSOR && IsWindowEnabled(h)) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -526,8 +1047,8 @@ void initTooltips() {
     if (!tooltip)
         return;
     updateTooltipFont();
-    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 450);
-    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 10000);
+    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 6000);
     for (auto [id, button] : controls) {
         TOOLINFOW tool{};
         tool.cbSize = sizeof tool;
@@ -540,12 +1061,12 @@ void initTooltips() {
     }
 }
 void layout() {
-    if (!window)
+    if (!window || controls.empty())
         return;
     auto [w, h] = sizeDip();
     if (tab == 1)
         activityPage = std::clamp(activityPage, 0, pageCount() - 1);
-    scrollY = std::clamp(scrollY, 0, std::max(0, contentHeight - static_cast<int>(h) + FOOTER));
+    scrollY = std::clamp(scrollY, 0, maxScroll());
     HDWP positions = BeginDeferWindowPos(static_cast<int>(controls.size()));
     auto move = [&](int id, float x, float y, float width, float height, bool visible = true) {
         auto ctl = controls.at(id);
@@ -568,68 +1089,66 @@ void layout() {
         else
             SetWindowPos(ctl, nullptr, nx, ny, nw, nh, flags);
     };
-    constexpr float navWidth = 96;
-    move(ID_OVERVIEW, 0, TITLE_HEIGHT, navWidth, BODY_TOP - TITLE_HEIGHT);
-    move(ID_ACTIVITY, navWidth, TITLE_HEIGHT, navWidth, BODY_TOP - TITLE_HEIGHT);
-    move(ID_SETTINGS, navWidth * 2, TITLE_HEIGHT, navWidth, BODY_TOP - TITLE_HEIGHT);
-    move(ID_MINIMIZE, w - 132, 0, 44, TITLE_HEIGHT);
-    move(ID_MAXIMIZE, w - 88, 0, 44, TITLE_HEIGHT);
-    move(ID_CLOSE, w - 44, 0, 44, TITLE_HEIGHT);
-    move(ID_REFRESH, 8, h - 30, 28, 28);
-    move(ID_COPY, 38, h - 30, 28, 28);
-    move(ID_STATUS, 68, h - 30, 28, 28);
-    move(ID_ABOUT, w - 68, h - 30, 28, 28);
-    move(ID_MORE, w - 36, h - 30, 28, 28);
-    const int preferences[] = {ID_THEME, ID_INTERVAL, ID_ONLINE, ID_TRAY, ID_NOTIFY, ID_AUTOSTART};
-    for (int row = 0; row < 6; ++row) {
-        const float y = BODY_TOP + 40 + row * 34 - scrollY;
-        move(preferences[row], 16, y, w - 32, 32, tab == 2 && y >= BODY_TOP && y + 32 <= h - FOOTER);
+    move(ID_CLOSE, w - CAPTION_BUTTON, 0, CAPTION_BUTTON, TITLE_HEIGHT);
+    move(ID_MAXIMIZE, w - 2 * CAPTION_BUTTON, 0, CAPTION_BUTTON, TITLE_HEIGHT);
+    move(ID_MINIMIZE, w - 3 * CAPTION_BUTTON, 0, CAPTION_BUTTON, TITLE_HEIGHT);
+    float actionX = w - 3 * CAPTION_BUTTON - 8 - ACTION;
+    for (int id : {ID_MORE, ID_REFRESH, ID_COPY, ID_APPEARANCE}) {
+        move(id, actionX, (TITLE_HEIGHT - ACTION) / 2.f, ACTION, ACTION);
+        actionX -= ACTION + 2;
     }
-    const float folderY = BODY_TOP + 296 - scrollY;
-    move(ID_HOME, w - 92, folderY, 32, 28, tab == 2 && folderY >= BODY_TOP && folderY + 28 <= h - FOOTER);
-    move(ID_RESET_HOME, w - 56, folderY, 32, 28, tab == 2 && folderY >= BODY_TOP && folderY + 28 <= h - FOOTER);
-    move(ID_STATS, w - 116, BODY_TOP + 8, 24, 24, tab == 1);
-    move(ID_MODELS, w - 84, BODY_TOP + 8, 24, 24, tab == 1);
-    move(ID_SESSIONS, w - 52, BODY_TOP + 8, 24, 24, tab == 1);
-    bool paging = tab == 1 && activityView != 0 && pageCount() > 1;
-    move(ID_PREV, w / 2 - 82, h - FOOTER - 32, 28, 26, paging);
-    move(ID_NEXT, w / 2 + 54, h - FOOTER - 32, 28, 26, paging);
+    const float segment = (w - 2 * PAD) / 3;
+    for (int i = 0; i < 3; ++i)
+        move(ID_OVERVIEW + i, PAD + static_cast<float>(i) * segment, NAV_TOP, segment, NAV_HEIGHT);
+    auto inView = [&](float y, float height) { return y >= BODY_TOP && y + height <= h; };
+    const float subY = static_cast<float>(SEGMENT_TOP - scrollY);
+    for (int i = 0; i < 3; ++i)
+        move(ID_STATS + i, PAD + static_cast<float>(i * SEGMENT_WIDTH), subY, SEGMENT_WIDTH, SEGMENT_HEIGHT,
+             tab == 1 && inView(subY, SEGMENT_HEIGHT));
+    const int preferences[] = {ID_THEME, ID_INTERVAL, ID_ONLINE, ID_NOTIFY, ID_TRAY, ID_AUTOSTART};
+    for (int row = 0; row < SETTING_COUNT; ++row) {
+        const float y = static_cast<float>(SEGMENT_TOP + row * SETTING_ROW - scrollY);
+        move(preferences[row], PAD, y, w - 2 * PAD, SETTING_ROW, tab == 2 && inView(y, SETTING_ROW));
+    }
+    const float folderY = static_cast<float>(DIR_TOP - scrollY) + (DIR_HEIGHT - ACTION) / 2.f;
+    const bool folderVisible = tab == 2 && inView(folderY, ACTION);
+    move(ID_RESET_HOME, w - PAD - 10 - ACTION, folderY, ACTION, ACTION, folderVisible);
+    move(ID_HOME, w - PAD - 10 - 2 * ACTION - 4, folderY, ACTION, ACTION, folderVisible);
+    const bool paging = tab == 1 && activityView != 0 && pageCount() > 1;
+    move(ID_PREV, w / 2 - 44 - ACTION, h - BOTTOM_PAD - ACTION, ACTION, ACTION, paging);
+    move(ID_NEXT, w / 2 + 44, h - BOTTOM_PAD - ACTION, ACTION, ACTION, paging);
     EnableWindow(controls[ID_PREV], activityPage > 0);
     EnableWindow(controls[ID_NEXT], activityPage + 1 < pageCount());
     if (positions)
         EndDeferWindowPos(positions);
-    int viewport = static_cast<int>(h) - BODY_TOP - FOOTER;
-    SCROLLINFO si{sizeof si,
-                  SIF_RANGE | SIF_PAGE | SIF_POS,
-                  0,
-                  std::max(0, contentHeight - BODY_TOP),
-                  static_cast<UINT>(std::max(1, viewport)),
-                  scrollY,
-                  0};
-    SCROLLINFO before{};
-    before.cbSize = sizeof before;
-    before.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-    GetScrollInfo(window, SB_VERT, &before);
-    if (before.nMax != si.nMax || before.nPage != si.nPage || before.nPos != si.nPos)
-        SetScrollInfo(window, SB_VERT, &si, TRUE);
 }
 void invalidateBody() {
     auto [w, h] = sizeDip();
-    RECT r{0, px(BODY_TOP), px(w), px(h - FOOTER)};
+    RECT r{0, px(BODY_TOP), px(w), px(h)};
     if (r.bottom > r.top)
         InvalidateRect(window, &r, FALSE);
+}
+void invalidateScrollbar() {
+    auto [w, h] = sizeDip();
+    RECT r{px(w - 18), px(BODY_TOP), px(w), px(h)};
+    InvalidateRect(window, &r, FALSE);
+}
+void scrollTo(int y) {
+    const int next = std::clamp(y, 0, maxScroll());
+    if (next == scrollY)
+        return;
+    scrollY = next;
+    layout();
+    invalidateBody();
 }
 void invalidateStatus() {
     auto [w, h] = sizeDip();
     if (tab == 0) {
-        RECT summary{px(w - 144), px(std::max(float(BODY_TOP), SUMMARY_TOP - float(scrollY))),
-                     px(w - 24), px(std::min(h - FOOTER, SUMMARY_TOP + 24.f - scrollY))};
+        RECT summary{px(PAD), px(std::max(float(BODY_TOP), float(SUMMARY_TOP - scrollY))), px(w - PAD),
+                     px(std::min(h, float(SUMMARY_TOP + SUMMARY_HEIGHT - scrollY)))};
         if (summary.bottom > summary.top)
             InvalidateRect(window, &summary, FALSE);
     }
-    auto it = controls.find(ID_STATUS);
-    if (it != controls.end())
-        InvalidateRect(it->second, nullptr, FALSE);
 }
 void updateCountdowns(time_t now) {
     const time_t minute = now / 60;
@@ -643,213 +1162,212 @@ void updateCountdowns(time_t now) {
         for (size_t i = 0; i < quota.windows.size(); ++i) {
             if (!quota.windows[i].reset)
                 continue;
-            const auto bounds = quotaBounds(i, w, y);
-            float top = bounds.Y + RESET_ROW - scrollY;
+            const auto bounds = quotaBounds(i, w, y, quota.windows.size());
+            const float top = bounds.Y + RESET_ROW - scrollY;
             RECT r{px(bounds.X), px(std::max(static_cast<float>(BODY_TOP), top)), px(bounds.GetRight()),
-                   px(std::min(h - FOOTER, top + 36))};
+                   px(std::min(h, top + 18))};
             if (r.bottom > r.top)
                 InvalidateRect(window, &r, FALSE);
         }
     };
     update(snap.quota, QUOTA_TOP);
     if (settings.online && !agy.exe.empty())
-        update(agy.quota, agySectionTop() + 62);
+        update(agy.quota, agySectionTop() + LABEL_H);
 }
 void paint() {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(window, &ps);
     RECT cr{};
     GetClientRect(window, &cr);
-    if (cr.right <= 0 || cr.bottom <= 0) {
+    Canvas canvas(dc, std::max(1L, cr.right), std::max(1L, cr.bottom));
+    if (cr.right <= 0 || cr.bottom <= 0 || !canvas.ok()) {
         EndPaint(window, &ps);
         return;
     }
-    Bitmap image(cr.right, cr.bottom, PixelFormat32bppPARGB);
-    Graphics g(&image);
-    g.Clear(colors.bg);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    g.ScaleTransform(dpiScale, dpiScale);
-    auto [w, h] = sizeDip();
-    SolidBrush chrome(colors.chrome);
-    g.FillRectangle(&chrome, 0.f, 0.f, w, float(BODY_TOP));
-    g.FillRectangle(&chrome, 0.f, h - FOOTER, w, float(FOOTER));
-    hairline(g, 0, TITLE_HEIGHT, w, TITLE_HEIGHT, colors.line);
-    hairline(g, 0, BODY_TOP - 1.f / dpiScale, w, BODY_TOP - 1.f / dpiScale, colors.line);
-    hairline(g, 0, h - FOOTER, w, h - FOOTER, colors.line);
-    drawGlyph(g, Glyph::Chart, 12, 10, 16, colors.accent);
-    text(g, L"Codex Pulse", 36, 4, w - 184, 28, TypeSize::title, colors.text);
-    text(g, sourceLabel(), 104, h - 29, w - 184, 26, TypeSize::caption, colors.muted);
-    auto saved = g.Save();
-    g.SetClip(RectF(0, BODY_TOP, w, std::max(1.f, h - BODY_TOP - FOOTER)));
-    g.TranslateTransform(0, static_cast<float>(-scrollY));
-    float end = tab == 0 ? drawOverview(g, w) : tab == 1 ? drawActivity(g, w) : drawSettings(g, w);
-    g.Restore(saved);
-    int newHeight = static_cast<int>(end);
-    if (newHeight != contentHeight) {
-        contentHeight = newHeight;
-        PostMessageW(window, WM_APP + 4, 0, 0);
+    bool changed = false;
+    {
+        Bitmap image(cr.right, cr.bottom, cr.right * 4, PixelFormat32bppPARGB, static_cast<BYTE *>(canvas.bits));
+        Graphics g(&image);
+        prepare(g);
+        auto [w, h] = sizeDip();
+        drawSurfaces(g, w, h);
+        drawHeader(g, w);
+        const int end = static_cast<int>(std::ceil(drawPage(g, w, h, Pass::Ink)));
+        changed = end != contentHeight;
+        contentHeight = end;
+        drawScrollbar(g);
     }
-    Graphics screen(dc);
-    screen.DrawImage(&image, 0, 0);
+    GdiFlush();
+    BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+           ps.rcPaint.bottom - ps.rcPaint.top, canvas.dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     EndPaint(window, &ps);
+    if (changed)
+        PostMessageW(window, MSG_LAYOUT, 0, 0);
+}
+void toggleSwitch(Graphics &g, float x, float y, bool on) {
+    RectF track(x, y, 40, 24);
+    if (on)
+        gradientRounded(g, track, 12, colors.accent, colors.accentEnd, false);
+    else
+        rounded(g, track, 12, colors.switchOff);
+    const float knob = on ? x + 18 : x + 2;
+    rounded(g, RectF(knob - .5f, y + 2.5f, 21, 21), 10.5f, Color(colors.dark ? 90 : 40, 0, 0, 0));
+    rounded(g, RectF(knob, y + 2, 20, 20), 10, Color(255, 255, 255));
+}
+Glyph buttonGlyph(int id) {
+    switch (id) {
+    case ID_MINIMIZE:
+        return Glyph::Minimize;
+    case ID_MAXIMIZE:
+        return IsZoomed(window) ? Glyph::Restore : Glyph::Maximize;
+    case ID_CLOSE:
+        return Glyph::Close;
+    case ID_REFRESH:
+        return Glyph::Refresh;
+    case ID_COPY:
+        return copied ? Glyph::Check : Glyph::Copy;
+    case ID_MORE:
+        return Glyph::More;
+    case ID_APPEARANCE:
+        return effectiveDark() ? Glyph::Sun : Glyph::Moon;
+    case ID_THEME:
+        return settings.theme == 0 ? Glyph::Auto : settings.theme == 1 ? Glyph::Sun : Glyph::Moon;
+    case ID_INTERVAL:
+        return Glyph::Clock;
+    case ID_ONLINE:
+        return Glyph::Cloud;
+    case ID_TRAY:
+        return Glyph::Tray;
+    case ID_NOTIFY:
+        return Glyph::Bell;
+    case ID_AUTOSTART:
+        return Glyph::Power;
+    case ID_HOME:
+        return Glyph::Folder;
+    case ID_RESET_HOME:
+        return Glyph::Reset;
+    case ID_PREV:
+        return Glyph::Left;
+    case ID_NEXT:
+        return Glyph::Right;
+    default:
+        return Glyph::Info;
+    }
+}
+void drawSettingRow(Graphics &g, int id, float w, float h, bool hovered, bool pressed) {
+    if (pressed || hovered)
+        rounded(g, RectF(4, 3, w - 8, h - 6), 10, pressed ? colors.pressed : colors.hover);
+    RectF badge(14, (h - 28) / 2, 28, 28);
+    rounded(g, badge, 8, alpha(colors.accent, colors.dark ? 46 : 26));
+    drawGlyph(g, buttonGlyph(id), badge.X + 6, badge.Y + 6, 16, colors.accent);
+    const wchar_t *label = id == ID_THEME      ? L"外观"
+                           : id == ID_INTERVAL ? L"刷新频率"
+                           : id == ID_ONLINE   ? L"在线额度"
+                           : id == ID_TRAY     ? L"最小化到托盘"
+                           : id == ID_NOTIFY   ? L"额度提醒"
+                                               : L"开机启动";
+    text(g, label, 54, 0, w - 54 - 150, h, TypeSize::body, colors.text);
+    if (id == ID_THEME) {
+        RectF seg(themeSegmentLeft(w), (h - 26) / 2, 90, 26);
+        rounded(g, seg, 8, colors.track);
+        const Glyph glyphs[] = {Glyph::Auto, Glyph::Sun, Glyph::Moon};
+        for (int i = 0; i < 3; ++i) {
+            RectF cell(seg.X + static_cast<float>(i) * 30, seg.Y, 30, 26);
+            const bool active = settings.theme == i;
+            if (active)
+                glassPanel(g, RectF(cell.X + 2, cell.Y + 2, cell.Width - 4, cell.Height - 4), 6, colors.thumb,
+                           !colors.dark);
+            drawGlyph(g, glyphs[i], cell.X + 8, cell.Y + 6, 14, active ? colors.text : colors.secondary);
+        }
+    } else if (id == ID_INTERVAL) {
+        text(g, std::to_wstring(settings.interval / 60) + L" 分钟", w - 34 - 100, 0, 100, h, TypeSize::body,
+             colors.secondary, Weight::Regular, StringAlignmentFar);
+        drawGlyph(g, Glyph::Right, w - 28, (h - 12) / 2, 12, colors.tertiary);
+    } else {
+        const bool on = id == ID_ONLINE ? settings.online : id == ID_TRAY ? settings.tray
+                        : id == ID_NOTIFY ? settings.notify : autostart();
+        toggleSwitch(g, w - 14 - 40, (h - 24) / 2, on);
+    }
 }
 void drawButton(const DRAWITEMSTRUCT *d) {
     const int pixelWidth = d->rcItem.right - d->rcItem.left, pixelHeight = d->rcItem.bottom - d->rcItem.top;
     if (pixelWidth <= 0 || pixelHeight <= 0)
         return;
-    Bitmap buffer(pixelWidth, pixelHeight, PixelFormat32bppPARGB);
-    Graphics g(&buffer);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    g.ScaleTransform(dpiScale, dpiScale);
-    float w = (d->rcItem.right - d->rcItem.left) / dpiScale,
-          h = (d->rcItem.bottom - d->rcItem.top) / dpiScale;
-    int id = static_cast<int>(d->CtlID);
-    bool active = (id >= ID_OVERVIEW && id <= ID_SETTINGS && id - ID_OVERVIEW == tab) ||
-                  (id >= ID_STATS && id <= ID_SESSIONS && id - ID_STATS == activityView);
-    bool pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0;
-    bool focusVisible = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
-    bool navigation = id >= ID_OVERVIEW && id <= ID_SETTINGS;
-    bool windowControl = id >= ID_MINIMIZE;
-    RECT position{};
-    GetWindowRect(d->hwndItem, &position);
-    MapWindowPoints(nullptr, window, reinterpret_cast<POINT *>(&position), 2);
-    const float originY = position.top / dpiScale;
-    const bool onChrome = originY < BODY_TOP || originY >= sizeDip().second - FOOTER;
-    g.Clear(onChrome && !(navigation && active) ? colors.chrome : colors.bg);
-    if (!navigation && (pressed || active || hoveredControl == id))
-        rounded(g, RectF(0, 0, w, h), windowControl ? 0 : 3,
-                id == ID_CLOSE && (pressed || hoveredControl == id) ? Color(196, 43, 28) : colors.soft);
-    if (focusVisible) {
-        hairline(g, 1, 1, w - 1, 1, colors.accent);
-        hairline(g, 1, h - 1, w - 1, h - 1, colors.accent);
-        hairline(g, 1, 1, 1, h - 1, colors.accent);
-        hairline(g, w - 1, 1, w - 1, h - 1, colors.accent);
-    }
-    Glyph glyph = Glyph::Info;
-    switch (id) {
-    case ID_MINIMIZE:
-        glyph = Glyph::Minimize;
-        break;
-    case ID_MAXIMIZE:
-        glyph = IsZoomed(window) ? Glyph::Restore : Glyph::Maximize;
-        break;
-    case ID_CLOSE:
-        glyph = Glyph::Close;
-        break;
-    case ID_OVERVIEW:
-        glyph = Glyph::Grid;
-        break;
-    case ID_ACTIVITY:
-    case ID_STATS:
-        glyph = Glyph::Chart;
-        break;
-    case ID_SETTINGS:
-        glyph = Glyph::Sliders;
-        break;
-    case ID_REFRESH:
-        glyph = Glyph::Refresh;
-        break;
-    case ID_COPY:
-        glyph = copied ? Glyph::Check : Glyph::Copy;
-        break;
-    case ID_MORE:
-        glyph = Glyph::More;
-        break;
-    case ID_THEME:
-        glyph = settings.theme == 0 ? Glyph::Auto : settings.theme == 1 ? Glyph::Sun : Glyph::Moon;
-        break;
-    case ID_INTERVAL:
-        glyph = Glyph::Clock;
-        break;
-    case ID_ONLINE:
-        glyph = Glyph::Cloud;
-        break;
-    case ID_TRAY:
-        glyph = Glyph::Tray;
-        break;
-    case ID_NOTIFY:
-        glyph = Glyph::Bell;
-        break;
-    case ID_AUTOSTART:
-        glyph = Glyph::Power;
-        break;
-    case ID_HOME:
-        glyph = Glyph::Folder;
-        break;
-    case ID_RESET_HOME:
-        glyph = Glyph::Reset;
-        break;
-    case ID_MODELS:
-        glyph = Glyph::Models;
-        break;
-    case ID_SESSIONS:
-        glyph = Glyph::Session;
-        break;
-    case ID_PREV:
-        glyph = Glyph::Left;
-        break;
-    case ID_NEXT:
-        glyph = Glyph::Right;
-        break;
-    case ID_STATUS:
-        glyph = busy                          ? Glyph::Refresh
-                : snap.online && !snap.cached ? Glyph::Check
-                : snap.cached                 ? Glyph::History
-                                              : Glyph::Warning;
-        break;
-    }
-    Color tone = disabled ? colors.muted : colors.text;
-    if (id == ID_CLOSE && (pressed || hoveredControl == id))
-        tone = Color(255, 255, 255);
-    if (id == ID_STATUS && !snap.online && !demo)
-        tone = colors.warning;
-    const bool settingRow = id >= ID_THEME && id <= ID_AUTOSTART && id != ID_HOME;
-    if (navigation) {
-        const wchar_t *labels[] = {L"概览", L"明细", L"设置"};
-        text(g, labels[id - ID_OVERVIEW], 0, 0, w, h, TypeSize::navigation,
-             active ? colors.text : colors.muted, false, StringAlignmentCenter);
-        hairline(g, w - 1.f / dpiScale, 0, w - 1.f / dpiScale, h, colors.line);
-        if (active) {
-            SolidBrush accent(colors.accent);
-            g.FillRectangle(&accent, 0.f, 0.f, w, 2.f);
-        } else
-            hairline(g, 0, h - 1.f / dpiScale, w, h - 1.f / dpiScale, colors.line);
-    } else if (settingRow) {
-        const wchar_t *label = id == ID_THEME ? L"外观" : id == ID_INTERVAL ? L"自动刷新"
-                             : id == ID_ONLINE ? L"在线额度" : id == ID_TRAY ? L"最小化到托盘"
-                             : id == ID_NOTIFY ? L"低额度提醒" : L"开机启动";
-        drawGlyph(g, glyph, 8, (h - 16) / 2, 16, colors.muted);
-        text(g, label, 36, 0, w - 172, h, TypeSize::body, colors.text);
-        if (id == ID_THEME || id == ID_INTERVAL)
-            text(g, id == ID_THEME ? themeLabel() : std::to_wstring(settings.interval / 60) + L" 分钟",
-                 w - 136, 0, 120, h, TypeSize::body, colors.muted, false, StringAlignmentFar);
-        else {
-            const bool enabled = id == ID_ONLINE ? settings.online : id == ID_TRAY ? settings.tray
-                                 : id == ID_NOTIFY ? settings.notify : autostart();
-            const float x = w - 32, y = (h - 16) / 2;
-            if (enabled) {
-                rounded(g, RectF(x, y, 16, 16), 2, colors.accent);
-                drawGlyph(g, Glyph::Check, x + 1, y + 1, 14, Color(255, 255, 255));
-            } else {
-                hairline(g, x, y, x + 16, y, colors.muted);
-                hairline(g, x, y + 16, x + 16, y + 16, colors.muted);
-                hairline(g, x, y, x, y + 16, colors.muted);
-                hairline(g, x + 16, y, x + 16, y + 16, colors.muted);
-            }
+    Canvas canvas(d->hDC, pixelWidth, pixelHeight);
+    if (!canvas.ok())
+        return;
+    const int id = static_cast<int>(d->CtlID);
+    const bool pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0;
+    const bool focusVisible = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+    const bool hovered = hoveredControl == id && !disabled;
+    {
+        Bitmap image(pixelWidth, pixelHeight, pixelWidth * 4, PixelFormat32bppPARGB, static_cast<BYTE *>(canvas.bits));
+        Graphics g(&image);
+        prepare(g);
+        RECT position{};
+        GetWindowRect(d->hwndItem, &position);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT *>(&position), 2);
+        {
+            // Reproduce the surfaces beneath this control so glass layers stay continuous.
+            auto [W, H] = sizeDip();
+            auto state = g.Save();
+            g.TranslateTransform(-position.left / dpiScale, -position.top / dpiScale);
+            drawSurfaces(g, W, H);
+            g.Restore(state);
         }
-    } else {
-        const float size = windowControl ? 12.f : 16.f;
-        drawGlyph(g, glyph, (w - size) / 2, (h - size) / 2, size, tone);
+        const float w = pixelWidth / dpiScale, h = pixelHeight / dpiScale;
+        const bool navigation = id >= ID_OVERVIEW && id <= ID_SETTINGS;
+        const bool subview = id >= ID_STATS && id <= ID_SESSIONS;
+        const bool settingRow = id >= ID_THEME && id <= ID_AUTOSTART && id != ID_HOME;
+        if (navigation || subview) {
+            const bool active = navigation ? id - ID_OVERVIEW == tab : id - ID_STATS == activityView;
+            const float radius = navigation ? 8.f : 7.f;
+            RectF thumb(3, 3, w - 6, h - 6);
+            if (active)
+                glassPanel(g, thumb, radius, colors.thumb, !colors.dark);
+            else if (hovered || pressed)
+                rounded(g, thumb, radius, pressed ? colors.pressed : colors.hover);
+            static const wchar_t *navLabels[] = {L"概览", L"明细", L"设置"};
+            static const wchar_t *subLabels[] = {L"趋势", L"模型", L"会话"};
+            text(g, navigation ? navLabels[id - ID_OVERVIEW] : subLabels[id - ID_STATS], 0, 0, w, h,
+                 navigation ? TypeSize::navigation : TypeSize::label,
+                 active || hovered ? colors.text : colors.secondary, active ? Weight::Semibold : Weight::Regular,
+                 StringAlignmentCenter);
+        } else if (settingRow) {
+            drawSettingRow(g, id, w, h, hovered, pressed);
+        } else if (id >= ID_MINIMIZE && id <= ID_CLOSE) {
+            const bool close = id == ID_CLOSE;
+            if (hovered || pressed) {
+                SolidBrush fill(close ? Color(pressed ? 200 : 255, 232, 17, 35) : pressed ? colors.pressed
+                                                                                          : colors.hover);
+                g.FillRectangle(&fill, -1.f, -1.f, w + 2, h + 2);
+            }
+            drawGlyph(g, buttonGlyph(id), (w - 12) / 2, (h - 12) / 2, 12,
+                      close && (hovered || pressed) ? Color(255, 255, 255) : colors.text);
+        } else {
+            if (pressed || hovered)
+                rounded(g, RectF(0, 0, w, h), 8, pressed ? colors.pressed : colors.hover);
+            Color tone = disabled || (id == ID_REFRESH && busy) ? colors.tertiary
+                         : hovered                              ? colors.text
+                                                                : colors.secondary;
+            if (id == ID_COPY && copied)
+                tone = colors.success;
+            drawGlyph(g, buttonGlyph(id), (w - 16) / 2, (h - 16) / 2, 16, tone);
+        }
+        if (focusVisible) {
+            GraphicsPath ring;
+            roundedPath(ring, RectF(1, 1, w - 2, h - 2), settingRow ? 10.f : 7.f);
+            Pen pen(colors.accent, 1.5f);
+            g.DrawPath(&pen, &ring);
+        }
     }
-    Graphics screen(d->hDC);
-    screen.DrawImage(&buffer, static_cast<int>(d->rcItem.left), static_cast<int>(d->rcItem.top));
+    GdiFlush();
+    BitBlt(d->hDC, d->rcItem.left, d->rcItem.top, pixelWidth, pixelHeight, canvas.dc, 0, 0, SRCCOPY);
 }
 void showWindow() {
     ShowWindow(window, SW_RESTORE);
     SetForegroundWindow(window);
-    InvalidateRect(window, nullptr, FALSE);
+    invalidateAll();
 }
 void updateWindowIcons() {
     const UINT dpi = static_cast<UINT>(std::lround(dpiScale * 96));
@@ -1183,7 +1701,7 @@ void refresh(bool includeAgy = true) {
 }
 std::wstring report() {
     std::wostringstream out;
-    out << L"Codex Pulse 1.0.14\r\n"
+    out << L"Codex Pulse " << APP_VERSION << L"\r\n"
         << (demo ? L"演示数据\r\n" : L"") << sourceLabel() << L"\r\n"
         << L"状态：" << wide(snap.status) << L"\r\n"
         << L"额度采样：" << timestamp(snap.quota.observed) << L"\r\n";
@@ -1242,7 +1760,7 @@ void chooseHome() {
         DWORD options;
         dialog->GetOptions(&options);
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        dialog->SetTitle(L"选择 Codex 数据目录（包含 auth.json 或 sessions 的目录）");
+        dialog->SetTitle(L"选择 Codex 数据目录");
         if (SUCCEEDED(dialog->Show(window))) {
             IShellItem *item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -1279,16 +1797,62 @@ void initializeAutostart() {
     if (result != ERROR_SUCCESS)
         MessageBoxW(window, L"无法启用开机启动。可在设置中重新开启。", L"Codex Pulse", MB_ICONWARNING);
 }
-
-void openAgyOverview() {
-    tab = 0;
+void selectTab(int next) {
+    tab = next;
     scrollY = 0;
+    contentHeight = 0;
+    layout();
     updateControlText();
+    invalidateAll();
+}
+void openAgyOverview() {
+    selectTab(0);
     showWindow();
     UpdateWindow(window);
-    scrollY = static_cast<int>(agySectionTop()) - BODY_TOP;
+    scrollY = static_cast<int>(agySectionTop()) - SUMMARY_TOP;
     layout();
-    InvalidateRect(window, nullptr, FALSE);
+    invalidateAll();
+}
+void showDetails() {
+    auto message = statusLabel() + L"\n\n" + sourceLabel() + L"\n采样：" + timestamp(snap.quota.observed) +
+                   L"\n本地日志：" + std::to_wstring(snap.activity.files) + L"\n异常记录：" +
+                   std::to_wstring(snap.activity.malformed) + L"\n凭据：" + wide(snap.authSource);
+    if (!agy.exe.empty())
+        message += L"\n\nAGY：" + agyStatus();
+    MessageBoxW(window, message.c_str(), L"连接详情", MB_OK | MB_ICONINFORMATION);
+}
+void showAbout() {
+    const auto message = std::wstring(L"Codex Pulse ") + APP_VERSION +
+                         L"\n\nCodex 额度来自 chatgpt.com，AGY 额度来自本机 agy 命令。\n无遥测，不上传会话内容。"
+                         L"\n独立工具，与 OpenAI 无隶属关系。";
+    MessageBoxW(window, message.c_str(), L"关于", MB_OK | MB_ICONINFORMATION);
+}
+void windowMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"打开 Codex 用量网页");
+    AppendMenuW(m, MF_STRING, 2, L"连接详情");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 3, L"关于 Codex Pulse");
+    AppendMenuW(m, MF_STRING, 4, L"退出\tCtrl+Q");
+    RECT anchor{};
+    GetWindowRect(controls[ID_MORE], &anchor);
+    const int result = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN, anchor.right,
+                                      anchor.bottom + px(4), 0, window, nullptr);
+    DestroyMenu(m);
+    switch (result) {
+    case 1:
+        ShellExecuteW(window, L"open", L"https://chatgpt.com/codex/settings/usage", nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case 2:
+        showDetails();
+        break;
+    case 3:
+        showAbout();
+        break;
+    case 4:
+        DestroyWindow(window);
+        break;
+    }
 }
 void menu(bool agyMenu) {
     HMENU m = CreatePopupMenu();
@@ -1328,10 +1892,8 @@ void menu(bool agyMenu) {
                       SW_SHOWNORMAL);
         break;
     case 5:
-        tab = 2;
-        scrollY = 0;
+        selectTab(2);
         showWindow();
-        layout();
         break;
     case 6:
         DestroyWindow(window);
@@ -1351,14 +1913,7 @@ void command(int id) {
         return;
     }
     if (id >= ID_OVERVIEW && id <= ID_SETTINGS) {
-        tab = id - ID_OVERVIEW;
-        scrollY = 0;
-        contentHeight = 0;
-        layout();
-        updateControlText();
-        for (int n = ID_OVERVIEW; n <= ID_SETTINGS; n++)
-            InvalidateRect(controls[n], nullptr, FALSE);
-        InvalidateRect(window, nullptr, FALSE);
+        selectTab(id - ID_OVERVIEW);
         return;
     }
     if (id >= ID_STATS && id <= ID_SESSIONS) {
@@ -1367,31 +1922,13 @@ void command(int id) {
         scrollY = 0;
         contentHeight = 0;
         layout();
-        for (int n = ID_STATS; n <= ID_SESSIONS; ++n)
-            InvalidateRect(controls[n], nullptr, FALSE);
-        invalidateBody();
+        invalidateAll();
         return;
     }
     if (id == ID_PREV || id == ID_NEXT) {
         activityPage = std::clamp(activityPage + (id == ID_NEXT ? 1 : -1), 0, pageCount() - 1);
         layout();
-        invalidateBody();
-        return;
-    }
-    if (id == ID_STATUS) {
-        auto message = statusLabel() + L"\n\n" + sourceLabel() + L"\n采样：" +
-                       timestamp(snap.quota.observed) + L"\n本地日志：" +
-                       std::to_wstring(snap.activity.files) + L"\n异常记录：" +
-                       std::to_wstring(snap.activity.malformed) + L"\n凭据：" + wide(snap.authSource);
-        MessageBoxW(window, message.c_str(), L"连接详情", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    if (id == ID_ABOUT) {
-        MessageBoxW(window,
-                    L"Codex Pulse 1.0.14\n\nCodex 额度由 chatgpt.com 提供，AGY 额度由本机 agy 命令提供。\n无遥测，不上传会话内容。\n\n账户额度与本机 Token "
-                    L"统计口径不同。\n缓存输入已包含在输入中，推理输出已包含在输出中。\n独立工具，与 OpenAI "
-                    L"无隶属关系。",
-                    L"关于", MB_OK | MB_ICONINFORMATION);
+        invalidateAll();
         return;
     }
     switch (id) {
@@ -1402,10 +1939,15 @@ void command(int id) {
         copyReport();
         return;
     case ID_MORE:
-        menu(false);
+        windowMenu();
         return;
+    case ID_APPEARANCE:
+        settings.theme = effectiveDark() ? 1 : 2;
+        updateColors();
+        break;
     case ID_THEME:
-        settings.theme = (settings.theme + 1) % 3;
+        settings.theme = themePick >= 0 ? themePick : (settings.theme + 1) % 3;
+        themePick = -1;
         updateColors();
         break;
     case ID_INTERVAL: {
@@ -1453,7 +1995,7 @@ void command(int id) {
     save();
     updateControlText();
     layout();
-    InvalidateRect(window, nullptr, FALSE);
+    invalidateAll();
 }
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == taskbarCreated && taskbarCreated) {
@@ -1471,9 +2013,6 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (GetMonitorInfoW(MonitorFromRect(&params->rgrc[0], MONITOR_DEFAULTTONEAREST), &monitor))
                     params->rgrc[0] = monitor.rcWork;
             }
-            // Preserve a genuine scrollbar only for overflowing content.
-            if (GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL)
-                params->rgrc[0].right -= GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(h));
             return 0;
         }
         break;
@@ -1521,10 +2060,6 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         POINT client = screen;
         ScreenToClient(h, &client);
-        RECT area{};
-        GetClientRect(h, &area);
-        if ((GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL) && client.x >= area.right)
-            return HTVSCROLL;
         return client.y < px(TITLE_HEIGHT) ? HTCAPTION : HTCLIENT;
     }
     case WM_CREATE: {
@@ -1533,32 +2068,32 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         const std::pair<int, const wchar_t *> defs[] = {{ID_OVERVIEW, L"概览"},
                                                         {ID_ACTIVITY, L"明细"},
                                                         {ID_SETTINGS, L"设置"},
-                                                        {ID_REFRESH, L"刷新   F5"},
+                                                        {ID_APPEARANCE, L""},
                                                         {ID_COPY, L"复制报告"},
-                                                        {ID_MORE, L"更多操作"},
+                                                        {ID_REFRESH, L"刷新   F5"},
+                                                        {ID_MORE, L"更多"},
+                                                        {ID_MINIMIZE, L"最小化"},
+                                                        {ID_MAXIMIZE, L"最大化"},
+                                                        {ID_CLOSE, L"收起到托盘"},
+                                                        {ID_STATS, L"趋势"},
+                                                        {ID_MODELS, L"模型"},
+                                                        {ID_SESSIONS, L"会话"},
                                                         {ID_THEME, L""},
                                                         {ID_INTERVAL, L""},
                                                         {ID_ONLINE, L""},
-                                                        {ID_TRAY, L""},
                                                         {ID_NOTIFY, L""},
-                                                        {ID_HOME, L"选择目录…"},
-                                                        {ID_RESET_HOME, L"恢复自动检测"},
+                                                        {ID_TRAY, L""},
                                                         {ID_AUTOSTART, L""},
-                                                        {ID_STATUS, L"连接状态"},
-                                                        {ID_ABOUT, L"关于"},
-                                                        {ID_STATS, L"趋势与今日用量"},
-                                                        {ID_MODELS, L"模型用量"},
-                                                        {ID_SESSIONS, L"最近会话"},
+                                                        {ID_HOME, L"选择目录"},
+                                                        {ID_RESET_HOME, L"恢复自动检测"},
                                                         {ID_PREV, L"上一页"},
-                                                        {ID_NEXT, L"下一页"},
-                                                        {ID_MINIMIZE, L"最小化"},
-                                                        {ID_MAXIMIZE, L"最大化"},
-                                                        {ID_CLOSE, L"收起到托盘"}};
+                                                        {ID_NEXT, L"下一页"}};
         for (auto [id, name] : defs)
             controls[id] = CreateWindowExW(
                 0, L"BUTTON", name, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, h,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
         initTooltips();
+        applyBackdrop();
         updateColors();
         updateControlText();
         SetTimer(h, 1, 1000, nullptr);
@@ -1568,7 +2103,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto hdr = reinterpret_cast<NMHDR *>(lp);
         if (hdr && hdr->hwndFrom == tooltip && hdr->code == TTN_GETDISPINFOW) {
             auto info = reinterpret_cast<NMTTDISPINFOW *>(lp);
-            tooltipBuffer = controlTip(GetDlgCtrlID(reinterpret_cast<HWND>(hdr->idFrom)));
+            const int id = GetDlgCtrlID(reinterpret_cast<HWND>(hdr->idFrom));
+            // Labelled controls speak for themselves; only icon buttons get a hover name.
+            tooltipBuffer = iconControl(id) ? controlTip(id) : std::wstring();
             info->lpszText = tooltipBuffer.data();
             return 0;
         }
@@ -1593,12 +2130,12 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             hideWindow();
         else {
             layout();
-            InvalidateRect(h, nullptr, FALSE);
+            invalidateAll();
         }
         return 0;
     case WM_GETMINMAXINFO: {
         auto mm = reinterpret_cast<MINMAXINFO *>(lp);
-        mm->ptMinTrackSize = {px(440), px(420)};
+        mm->ptMinTrackSize = {px(MIN_WIDTH), px(MIN_HEIGHT)};
         MONITORINFO monitor{};
         monitor.cbSize = sizeof monitor;
         if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -1618,61 +2155,105 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         updateTray();
         updateTooltipFont();
         layout();
-        InvalidateRect(h, nullptr, FALSE);
+        invalidateAll();
         return 0;
     }
     case WM_DISPLAYCHANGE:
         updateTray();
         return 0;
+    case WM_DWMCOMPOSITIONCHANGED:
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
+        applyBackdrop();
         updateColors();
+        updateControlText();
         updateWindowIcons();
         updateTray();
         return 0;
-    case WM_MOUSEWHEEL: {
-        auto [w, height] = sizeDip();
-        (void)w;
-        int maxScroll = std::max(0, contentHeight - static_cast<int>(height) + FOOTER);
-        scrollY = std::clamp(scrollY - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * 54, 0, maxScroll);
-        layout();
-        invalidateBody();
+    case WM_MOUSEWHEEL:
+        scrollTo(scrollY - GET_WHEEL_DELTA_WPARAM(wp) * 56 / WHEEL_DELTA);
         return 0;
-    }
     case WM_VSCROLL: {
-        SCROLLINFO si{};
-        si.cbSize = sizeof si;
-        si.fMask = SIF_ALL;
-        GetScrollInfo(h, SB_VERT, &si);
+        const int page = std::max(40, static_cast<int>(sizeDip().second) - BODY_TOP - 40);
         int pos = scrollY;
         switch (LOWORD(wp)) {
         case SB_LINEUP:
-            pos -= 36;
+            pos -= 40;
             break;
         case SB_LINEDOWN:
-            pos += 36;
+            pos += 40;
             break;
         case SB_PAGEUP:
-            pos -= static_cast<int>(si.nPage);
+            pos -= page;
             break;
         case SB_PAGEDOWN:
-            pos += static_cast<int>(si.nPage);
-            break;
-        case SB_THUMBTRACK:
-            pos = si.nTrackPos;
+            pos += page;
             break;
         case SB_TOP:
             pos = 0;
             break;
         case SB_BOTTOM:
-            pos = si.nMax;
+            pos = maxScroll();
             break;
         }
-        scrollY = std::clamp(pos, 0, std::max(0, si.nMax - static_cast<int>(si.nPage) + 1));
-        layout();
-        invalidateBody();
+        scrollTo(pos);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        const float x = GET_X_LPARAM(lp) / dpiScale, y = GET_Y_LPARAM(lp) / dpiScale;
+        RectF thumb;
+        if (scrollThumb(thumb) && x >= sizeDip().first - 18 && y >= BODY_TOP) {
+            if (y < thumb.Y || y > thumb.GetBottom()) {
+                SendMessageW(h, WM_VSCROLL, y < thumb.Y ? SB_PAGEUP : SB_PAGEDOWN, 0);
+            } else {
+                scrollDrag = true;
+                dragOrigin = y;
+                dragScroll = scrollY;
+                SetCapture(h);
+                invalidateScrollbar();
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE: {
+        const float x = GET_X_LPARAM(lp) / dpiScale, y = GET_Y_LPARAM(lp) / dpiScale;
+        if (scrollDrag) {
+            RectF thumb;
+            if (scrollThumb(thumb)) {
+                const float travel = sizeDip().second - BODY_TOP - 8 - thumb.Height;
+                if (travel > 0)
+                    scrollTo(dragScroll + static_cast<int>((y - dragOrigin) * maxScroll() / travel));
+            }
+            return 0;
+        }
+        const bool hover = maxScroll() > 0 && x >= sizeDip().first - 18 && y >= BODY_TOP;
+        if (hover != scrollHover) {
+            scrollHover = hover;
+            invalidateScrollbar();
+            if (hover) {
+                TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, h, 0};
+                TrackMouseEvent(&track);
+            }
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (scrollHover) {
+            scrollHover = false;
+            invalidateScrollbar();
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (scrollDrag)
+            ReleaseCapture();
+        break;
+    case WM_CAPTURECHANGED:
+        if (scrollDrag) {
+            scrollDrag = false;
+            invalidateScrollbar();
+        }
+        break;
     case WM_KEYDOWN:
         if (wp == VK_F5)
             refresh();
@@ -1729,7 +2310,6 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         nextRefresh = std::time(nullptr) + wait;
         updateControlText();
         updateTray();
-        invalidateStatus();
         layout();
         InvalidateRect(h, nullptr, FALSE);
         if (settings.notify && !snap.cached && snap.online) {
@@ -1746,7 +2326,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case WM_APP + 4:
+    case MSG_LAYOUT:
         layout();
         return 0;
     case WM_TIMER:
@@ -1846,13 +2426,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &desktop, 0);
     int width = px(DEFAULT_WIDTH),
         height = std::min(px(DEFAULT_HEIGHT), static_cast<int>(desktop.bottom - desktop.top - 32));
+    // No WS_CAPTION: the window draws its own caption, and DWM must not paint
+    // native caption buttons into the extended glass frame.
     window = CreateWindowExW(WS_EX_APPWINDOW, CLASS_NAME, demo ? L"Codex Pulse · 演示" : L"Codex Pulse",
-                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, desktop.right - width - 24,
-                             desktop.bottom - height - 16, width, height, nullptr, nullptr, inst, nullptr);
+                             WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                                 WS_CLIPCHILDREN,
+                             desktop.right - width - 24, desktop.bottom - height - 16, width, height, nullptr,
+                             nullptr, inst, nullptr);
     if (!window)
         return 4;
-    // Keep Windows' default non-client composition. Attribute 2 takes a rendering
-    // policy enum, not BOOL: TRUE would disable DWM rendering of the title bar.
     int corner = 2;
     DwmSetWindowAttribute(window, 33, &corner, sizeof corner);
     updateWindowIcons();

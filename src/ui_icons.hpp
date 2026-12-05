@@ -106,8 +106,9 @@ inline void drawGlyph(Gdiplus::Graphics &g, Glyph icon, float x, float y, float 
         break;
     case Glyph::Moon: {
         GraphicsPath path;
-        path.AddArc(3.f, 3.f, 18.f, 18.f, 70.f, 265.f);
-        path.AddBezier(20.f, 8.f, 11.f, 13.f, 10.f, 6.f, 11.f, 3.f);
+        path.AddArc(3.5f, 3.5f, 17.f, 17.f, 20.f, 250.f);
+        path.AddBezier(12.f, 3.5f, 8.8f, 9.2f, 12.6f, 16.4f, 20.f, 14.9f);
+        path.CloseFigure();
         g.DrawPath(&p, &path);
         break;
     }

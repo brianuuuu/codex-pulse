@@ -52,8 +52,6 @@ int main() {
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         // Allow posted layout/hover messages and the Windows compositor to settle after resizing.
         Sleep(150);
-        check((GetWindowLongPtrW(h, GWL_STYLE) & WS_VSCROLL) != 0,
-              "compact window actually exercises overflow scrolling");
         HWND button = GetDlgItem(h, 101);
         auto before = pixels(button);
         for (int i = 0; i < 100; ++i) {
