@@ -105,6 +105,7 @@ inline time_t isoTime(const std::string &s) {
     return t;
 }
 constexpr int64_t FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
+constexpr int64_t WEEK_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 struct Window {
     std::string name;
     double used = -1;
@@ -121,6 +122,56 @@ struct Quota {
     time_t observed = 0;
     bool usable() const {
         return std::any_of(windows.begin(), windows.end(), [](auto &w) { return w.valid(); });
+    }
+};
+// Keep the tray and the floating bar on the same window, even with multiple model families.
+inline const Window *lowestRemaining(const Quota &quota, int64_t seconds = 0) {
+    const Window *lowest = nullptr;
+    for (const auto &w : quota.windows)
+        if (w.valid() && (!seconds || w.seconds == seconds) && (!lowest || w.used > lowest->used))
+            lowest = &w;
+    return lowest;
+}
+inline const Window *primaryQuota(const Quota &quota) {
+    const auto *fiveHour = lowestRemaining(quota, FIVE_HOUR_WINDOW_SECONDS);
+    return fiveHour ? fiveHour : lowestRemaining(quota);
+}
+// Group windows that cross the threshold together. Keep the last reset for
+// each window so an unrelated quota cannot re-trigger a previous reminder.
+class QuotaAlerts {
+    std::string account;
+    std::map<std::pair<std::string, int64_t>, time_t> announced;
+
+  public:
+    std::vector<const Window *> collect(const Quota &quota, const std::string &identity,
+                                       int remaining, time_t now) {
+        if (identity != account) {
+            announced.clear();
+            account = identity;
+        }
+        std::vector<const Window *> result;
+        for (const auto &w : quota.windows) {
+            if (!w.valid() || (w.reset && w.reset <= now))
+                continue;
+            const auto key = std::make_pair(w.name, w.seconds);
+            const auto last = announced.find(key);
+            if (w.used < 100 - remaining) {
+                if (last != announced.end() && !last->second)
+                    announced.erase(last);
+                continue;
+            }
+            // A relative reset_after_seconds may drift slightly across samples.
+            if (last != announced.end() && (!last->second || last->second > now)) {
+                if (!last->second && w.reset)
+                    last->second = w.reset;
+                continue;
+            }
+            announced[key] = w.reset;
+            result.push_back(&w);
+        }
+        std::stable_sort(result.begin(), result.end(),
+                         [](auto a, auto b) { return a->used > b->used; });
+        return result;
     }
 };
 inline Window parseWindow(const json &j, std::string name, bool local, time_t observed) {

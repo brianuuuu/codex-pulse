@@ -68,7 +68,7 @@ inline Quota parseAgyUsage(const std::string &output) {
                 win.seconds = FIVE_HOUR_WINDOW_SECONDS;
                 win.name = prefix.empty() ? "5 小时额度" : prefix + " 5 小时额度";
             } else if (isWeekly) {
-                win.seconds = 604800;
+                win.seconds = WEEK_WINDOW_SECONDS;
                 win.name = prefix.empty() ? "每周额度" : prefix + " 每周额度";
             } else {
                 win.name = !prefix.empty() && !period.empty() ? prefix + " · " + period : std::move(label);

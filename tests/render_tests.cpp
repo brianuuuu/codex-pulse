@@ -194,8 +194,8 @@ int main() {
         {L"本机 Token", TypeSize::heading, 160, 24, true},
         {L"5 小时额度", TypeSize::body, 180, 20, false},
         {L"重置 11-16 18:30", TypeSize::caption, 192, 18, false},
-        {L"99.9%", TypeSize::quota, 120, 32, false},
-        {L"203.3 M", TypeSize::metric, 128, 30, false},
+        {L"100", TypeSize::quota, 90, 52, true},
+        {L"203.3 M", TypeSize::metric, 128, 32, true},
         {L"gpt-5.1-codex", TypeSize::body, 192, 32, false},
         {L"输入 / Input", TypeSize::body, 160, 28, false},
         {L"8.45 M", TypeSize::caption, 55, 20, false},
@@ -358,6 +358,13 @@ int main() {
     command(ID_APPEARANCE);
     check(!effectiveDark(), "title-bar theme toggle switches back to light mode");
     command(ID_OVERVIEW);
+    snap.quota.windows.push_back({"代码审查", 84.3, WEEK_WINDOW_SECONDS, std::time(nullptr) + 93200});
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    const auto extra = quotaBounds(2, pageWidth, QUOTA_TOP, 3);
+    check(extra.GetBottom() < sizeDip().second && extra.Width == pageWidth - 2 * PAD,
+          "a third quota fits in a full-width compact row above the fold");
+    savePreview(L"dist/preview-third.png");
+    snap = demoSnapshot();
     snap.quota.windows.resize(8, snap.quota.windows.front());
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     layout();
@@ -483,6 +490,29 @@ int main() {
     removeTrayItem(agyTray);
     SendMessageW(window, taskbarCreated, 0, 0);
     check(codexTray.added && agyTray.added, "tray recreation restores both providers");
+    command(ID_SETTINGS);
+    check(IsWindowVisible(controls[ID_TRAY_ICONS]) && settings.showTrayIcons,
+          "settings has an independent tray icon switch");
+    command(ID_TRAY_ICONS);
+    check(!settings.showTrayIcons && !codexTray.added && !agyTray.added && !codexTray.icon && !agyTray.icon,
+          "disabling tray icons removes both icons immediately");
+    check(settings.tray && !IsWindowEnabled(controls[ID_TRAY]) && !canHideDashboard(),
+          "no background entry disables minimize-to-background but preserves the preference");
+    SendMessageW(window, taskbarCreated, 0, 0);
+    SendMessageW(window, WM_THEMECHANGED, 0, 0);
+    updateTray();
+    check(!codexTray.added && !agyTray.added, "Explorer restart, theme change and refresh respect opt-out");
+    SendMessageW(window, MSG_TRAY, 0, MAKELPARAM(NIN_SELECT, AGY_TRAY_ID));
+    check(tab == TAB_SETTINGS, "late tray events ignored after hiding icons");
+    command(ID_CLOSE);
+    check(IsWindowVisible(window) && IsIconic(window), "closing with no bar or tray leaves a taskbar entry");
+    showWindow();
+    command(ID_MINIMIZE);
+    check(IsWindowVisible(window) && IsIconic(window), "minimizing without a background entry uses taskbar");
+    showWindow();
+    command(ID_TRAY_ICONS);
+    check(codexTray.added && agyTray.added && settings.tray && IsWindowEnabled(controls[ID_TRAY]),
+          "turning the switch on restores both icons and the previous minimize preference");
     const auto savedPath = env(L"PATH");
     const auto savedHome = settings.home;
     const auto savedSnap = snap;
@@ -549,14 +579,292 @@ int main() {
         updateColors();
         updateTray();
     }
+    // Floating bar uses the same values as the main page and works when that page is hidden.
+    check(quotaPercent(0) == L"0%" && quotaPercent(81.5) == L"81.5%" &&
+              quotaPercent(.02) == L"<0.1%" && quotaPercent(100 - 99.9) == L"0.1%" && quotaPercent(-1) == L"—",
+          "rounding never confuses unavailable, exhausted and fractional quotas");
+    check(shortCountdown(0, 1234) == L"未提供" && shortCountdown(1234, 1234) == L"待刷新" &&
+              shortCountdown(1235, 1234) == L"1m" && shortCountdown(1234 + 7320, 1234) == L"2h 2m",
+          "bar countdown handles missing, expired, imminent and normal resets");
+    const auto clamped = clampBarPosition({10000, -8000}, {400, 80}, {-1920, -100, 0, 980});
+    check(clamped.x == -400 && clamped.y == -100, "bar stays inside a secondary monitor work area");
+    settings.theme = 1;
+    updateColors();
+    snap = demoSnapshot();
+    command(ID_CODEX_QUOTA);
+    auto data = currentBarData();
+    check(data.first.status == L"演示" && data.first.primary.used == 34 && data.first.weekly.used == 62,
+          "bar shows both Codex windows");
+    auto previewBar = [&](const std::wstring &name, bool compact) {
+        auto prefs = settings.bar;
+        prefs.compact = compact;
+        // Documentation uses sample values with the normal connected layout.
+        auto sample = data;
+        if (sample.first.status == L"演示" && sample.first.primary.valid())
+            sample.first.status.clear();
+        if (sample.second && sample.second->status == L"演示")
+            sample.second->status.clear();
+        const BarLayout bounds(compact, sample);
+        const auto &grip = bounds[BarAction::Grip];
+        check(grip.Width >= (compact ? 56 : 68) && grip.Height == bounds.height - BarLayout::margin * 2,
+              "full-height grip includes service names");
+        for (auto icon : {BarAction::Source, BarAction::SecondSource}) {
+            const auto &cell = bounds[icon];
+            if (cell.Width) {
+                const float y = cell.Y + cell.Height / 2;
+                check(bounds.hit(45, y) == BarAction::Grip && bounds.hit(cell.X + cell.Width / 2, y) == icon,
+                      "only the chevron opens a menu next to each drag zone");
+            }
+        }
+        for (float scale : {1.f, 1.25f, 1.5f, 2.f}) {
+            Bitmap bitmap(static_cast<int>(bounds.width * scale), static_cast<int>(bounds.height * scale),
+                          PixelFormat32bppPARGB);
+            {
+                Graphics g(&bitmap);
+                g.Clear(Color(0, 0, 0, 0));
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
+                g.SetPixelOffsetMode(PixelOffsetModeHalf);
+                g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+                g.ScaleTransform(scale, scale);
+                drawBar(g, sample, prefs, bounds, BarAction::None, BarAction::None, std::time(nullptr));
+            }
+            Color corner, center;
+            bitmap.GetPixel(0, 0, &corner);
+            bitmap.GetPixel(bitmap.GetWidth() / 2, bitmap.GetHeight() / 2, &center);
+            check(corner.GetA() == 0 && center.GetA() == 255, "bar has transparent corners and readable content");
+            const auto path = L"dist/preview-bar-" + name + L"-" + std::to_wstring(int(scale * 96)) + L".png";
+            check(bitmap.Save(path.c_str(), &png, nullptr) == Ok, "save bar preview");
+        }
+    };
+    previewBar(L"light", false);
+    previewBar(L"compact", true);
+    command(ID_APPEARANCE);
+    data = currentBarData();
+    previewBar(L"dark", false);
+    command(ID_APPEARANCE);
+    onBarAction(BarAction::Both);
+    data = currentBarData();
+    check(!settings.bar.visible && data.second && !data.first.agy && data.second->agy &&
+              data.first.primary.used == 34 && data.first.weekly.used == 62 &&
+              data.second->primary.used == 18.5 && data.second->weekly.used == 42,
+          "both mode can be configured before opening and shows all four windows");
+    previewBar(L"both", false);
+    previewBar(L"both-compact", true);
+    command(ID_APPEARANCE);
+    data = currentBarData();
+    previewBar(L"both-dark", false);
+    command(ID_APPEARANCE);
+    command(ID_SETTINGS);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    check(IsWindowVisible(controls[ID_BAR_MODE]) && barModeLabel() == L"Codex + AGY",
+          "settings shows both providers for a hidden bar");
+    command(ID_BAR_SETTING);
+    command(ID_TRAY_ICONS);
+    check(settings.bar.visible && canHideDashboard() && IsWindowEnabled(controls[ID_TRAY]) &&
+              std::wstring(minimizeLabel()) == L"最小化到悬浮栏", "minimize destination follows the active bar");
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    savePreview(L"dist/preview-settings-both.png");
+    command(ID_TRAY_ICONS);
+    command(ID_BAR_SETTING);
+    command(ID_CODEX_QUOTA);
+    snap.quota.windows[0].used = -1;
+    data = currentBarData();
+    check(!data.first.primary.valid() && data.first.weekly.used == 62 && data.second->primary.used == 18.5,
+          "weekly-only results stay aligned with the second provider");
+    previewBar(L"both-weekly-only", false);
+    snap = demoSnapshot();
+    demo = false;
+    agy.exe.clear();
+    data = currentBarData();
+    check(data.first.primary.valid() && data.second->status == L"未安装" &&
+              !data.second->primary.valid() && !data.second->weekly.valid(),
+          "unavailable AGY does not hide or replace Codex values");
+    previewBar(L"both-unavailable", false);
+    agy.exe = L"agy.exe";
+    agy.quota = demoAgyQuota();
+    settings.online = false;
+    data = currentBarData();
+    check(!data.second->primary.valid() && data.second->status == L"已暂停",
+          "paused AGY does not display its previous quota");
+    settings.online = true;
+    data = currentBarData();
+    check(data.first.status.empty() && data.second->status.empty(), "connected rows show just the service name");
+    agy.busy = true;
+    data = currentBarData();
+    check(!data.busy() && data.second->busy && !data.first.busy && data.second->status.empty(),
+          "background refresh with valid data does not move the service name");
+    agy.busy = false;
+    agy.error = L"请求失败";
+    data = currentBarData();
+    check(data.second->status == L"上次采样" && data.first.status.empty(),
+          "AGY refresh failure labels only the affected row");
+    agy.error.clear();
+    agy.exe.clear();
+    agy.quota = {};
+    demo = true;
+    onBarAction(BarAction::Codex);
+    snap.quota.windows[0].used = -1;
+    data = currentBarData();
+    check(data.first.primary.used == 62 && !data.first.weekly.valid(), "weekly fallback is not duplicated on the bar");
+    snap.quota.windows.clear();
+    data = currentBarData();
+    check(!data.first.primary.valid() && !data.first.weekly.valid(), "missing quota is not shown as exhausted");
+    previewBar(L"empty", false);
+    snap = demoSnapshot();
+    snap.quota.windows[0].used = 90.1;
+    snap.quota.windows[1].used = 88.5;
+    snap.quota.windows[1].reset = std::time(nullptr) - 100;
+    demo = false;
+    snap.cached = true;
+    data = currentBarData();
+    check(data.first.status == L"上次采样" && quotaTone(data.first.primary).GetValue() == colors.critical.GetValue() &&
+              quotaTone(data.first.weekly).GetValue() == colors.warning.GetValue(), "cached and low quotas are labeled");
+    previewBar(L"warning", false);
+    snap.quota.source = "local";
+    check(currentBarData().first.status == L"本地快照", "local snapshots stay labeled even during a refresh");
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    savePreview(L"dist/preview-warning.png");
+    demo = true;
+    snap = demoSnapshot();
+    const HWND focusBefore = GetForegroundWindow();
+    command(ID_BAR);
+    HWND bar = nullptr;
+    while ((bar = FindWindowExW(nullptr, bar, L"CodexPulse.FloatingBar.1", nullptr))) {
+        if (GetWindowThreadProcessId(bar, nullptr) == GetCurrentThreadId())
+            break;
+    }
+    check(settings.bar.visible && bar && IsWindowVisible(bar), "dashboard toggle opens a real floating bar");
+    const auto style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+    check((style & WS_EX_TOOLWINDOW) && (style & WS_EX_LAYERED) && (style & WS_EX_NOACTIVATE) &&
+              (style & WS_EX_TOPMOST) && !GetWindow(bar, GW_OWNER), "independent layered topmost tool window");
+    check(GetForegroundWindow() == focusBefore && SendMessageW(bar, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE,
+          "opening the bar does not steal foreground focus");
+    auto barCenter = [&](BarAction action) {
+        const BarLayout bounds(settings.bar.compact, currentBarData());
+        const auto &cell = bounds[action];
+        const float x = cell.X + cell.Width / 2, y = cell.Y + cell.Height / 2;
+        check(bounds.hit(x, y) == action, "bar draws and hits the same button");
+        const double scale = GetDpiForWindow(bar) / 96.;
+        return MAKELPARAM(int(x * scale), int(y * scale));
+    };
+    auto clickBar = [&](BarAction action) {
+        const auto pt = barCenter(action);
+        SendMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+        SendMessageW(bar, WM_LBUTTONUP, 0, pt);
+    };
+    clickBar(BarAction::Pin);
+    check(!settings.bar.pinned && !(GetWindowLongPtrW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST),
+          "unpin clears the native topmost style");
+    clickBar(BarAction::Pin);
+    RECT full{}, small{};
+    GetWindowRect(bar, &full);
+    clickBar(BarAction::Compact);
+    GetWindowRect(bar, &small);
+    check(settings.bar.compact && small.right - small.left < full.right - full.left &&
+              small.bottom - small.top < full.bottom - full.top, "compact mode reduces both dimensions");
+    clickBar(BarAction::Compact);
+    const auto grip = barCenter(BarAction::Grip);
+    SendMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, grip);
+    SendMessageW(bar, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(LOWORD(grip) + 40, HIWORD(grip) + 70));
+    SendMessageW(bar, WM_LBUTTONUP, 0, grip);
+    check(settings.bar.position && settings.bar.position->x == full.left + 40 &&
+              settings.bar.position->y == full.top + 70, "drag commits the new position on release");
+    onBarAction(BarAction::Reset);
+    check(!settings.bar.position, "bar reset clears the previous monitor position");
+    command(ID_SETTINGS);
+    command(ID_CLOSE);
+    check(!IsWindowVisible(window) && IsWindowVisible(bar), "bar stays open when dashboard is hidden");
+    clickBar(BarAction::Refresh);
+    check(!IsWindowVisible(window) && IsWindowVisible(bar), "bar refresh does not restore dashboard");
+    onBarAction(BarAction::Agy);
+    check(settings.bar.mode == BarMode::Agy && currentBarData().first.primary.used == 18.5,
+          "bar switches to AGY data");
+    clickBar(BarAction::Weekly);
+    check(tab == TAB_AGY && IsWindowVisible(window), "bar opens selected provider");
+    onBarAction(BarAction::Codex);
+    command(ID_STATS);
+    clickBar(BarAction::Primary);
+    check(tab == TAB_CODEX && codexView == 0, "bar always restores the Codex quota page");
+    onBarAction(BarAction::Both);
+    RECT dual{};
+    GetWindowRect(bar, &dual);
+    check(dual.bottom - dual.top > full.bottom - full.top && dual.right - dual.left <= full.right - full.left,
+          "dual layout shows two rows with a shared set of actions");
+    for (int y : {36, 92}) {
+        const auto scale = GetDpiForWindow(bar) / 96.f;
+        const auto name = MAKELPARAM(int(45 * scale), int(y * scale));
+        SendMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, name);
+        SendMessageW(bar, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(LOWORD(name) + 30, HIWORD(name) + 35));
+        SendMessageW(bar, WM_LBUTTONUP, 0, name);
+        check(settings.bar.position && settings.bar.position->x == dual.left + 30 &&
+                  settings.bar.position->y == dual.top + 35 && tab == TAB_CODEX,
+              "dragging either provider label moves the bar without opening a menu or dashboard");
+        onBarAction(BarAction::Reset);
+    }
+    clickBar(BarAction::SecondPrimary);
+    check(tab == TAB_AGY, "second row opens AGY");
+    clickBar(BarAction::Weekly);
+    check(tab == TAB_CODEX && codexView == 0, "first row opens Codex");
+    clickBar(BarAction::Compact);
+    clickBar(BarAction::SecondWeekly);
+    check(tab == TAB_AGY && settings.bar.compact, "compact mode preserves the second row and hit targets");
+    clickBar(BarAction::Primary);
+    check(tab == TAB_CODEX, "compact mode opens the right dashboard");
+    clickBar(BarAction::Compact);
+    snap.quota.windows.clear();
+    agy.quota.windows.clear();
+    clickBar(BarAction::Refresh);
+    check(snap.quota.usable() && agy.quota.usable(), "shared refresh updates both demo samples");
+    clickBar(BarAction::Hide);
+    check(!settings.bar.visible && !IsWindowVisible(bar), "bar close action also resets the toggle");
+    command(ID_AGY);
+    command(ID_BAR);
+    check(settings.bar.mode == BarMode::Both && currentBarData().second && IsWindowVisible(bar),
+          "opening from another tab preserves both mode");
+    clickBar(BarAction::Hide);
+    command(ID_BAR_SETTING);
+    check(IsWindowVisible(bar), "settings can reopen the bar");
+    command(ID_TRAY_ICONS);
     command(ID_MINIMIZE);
-    check(!IsWindowVisible(window), "integrated minimize respects tray preference");
+    check(!IsWindowVisible(window) && IsWindowVisible(bar) && !codexTray.added && !agyTray.added,
+          "bar alone is a usable minimized mode");
+    SendMessageW(window, taskbarCreated, 0, 0);
+    check(!IsWindowVisible(window) && IsWindowVisible(bar) && !codexTray.added && !agyTray.added,
+          "Explorer recreation does not change bar-only mode");
+    const auto foreground = GetForegroundWindow();
+    demo = false;
+    auto red = demoAgyQuota();
+    red.windows.front().used = 99;
+    QuotaAlerts testAlerts;
+    notifyLowQuota(codexTray, testAlerts, red, "test");
+    check(quotaTip && IsWindowVisible(quotaTip) && quotaTipText.find(L"Codex") != std::wstring::npos &&
+              !codexTray.added && !IsWindowVisible(window) && foreground == GetForegroundWindow(),
+          "without tray icons a low-quota notice appears without stealing focus");
+    notifyLowQuota(agyTray, testAlerts, red, "test-agy");
+    check(quotaTipText.find(L"AGY") != std::wstring::npos && quotaTipText.find(L"Codex") != std::wstring::npos,
+          "concurrent low-quota notices stay readable together");
+    SendMessageW(window, WM_TIMER, QUOTA_TIP_TIMER, 0);
+    check(!quotaTip && quotaTipText.empty(), "low-quota notice dismisses on timer");
+    demo = true;
+    clickBar(BarAction::SecondPrimary);
+    check(IsWindowVisible(window) && tab == TAB_AGY, "bar opens dashboard with tray disabled");
+    command(ID_CLOSE);
+    check(!IsWindowVisible(window) && IsWindowVisible(bar), "close hides to bar without a tray");
+    clickBar(BarAction::Hide);
+    check(IsWindowVisible(window) && IsIconic(window) && !IsWindowVisible(bar),
+          "hiding the last background entry returns the app to the taskbar");
+    showWindow();
+    command(ID_BAR_SETTING);
+    command(ID_TRAY_ICONS);
+    command(ID_MINIMIZE);
+    check(!IsWindowVisible(window) && IsWindowVisible(bar), "integrated minimize keeps the bar running");
     showWindow();
     command(ID_CLOSE);
     check(!IsWindowVisible(window), "integrated close collects into tray");
     showWindow();
     check(IsWindowVisible(window), "window restores after integrated close");
     DestroyWindow(window);
+    check(!IsWindow(bar), "exiting the app destroys the independent bar");
     window = nullptr;
     std::cout << "PASS: " << checks << " icon, number and timer rendering checks\n";
     GdiplusShutdown(token);

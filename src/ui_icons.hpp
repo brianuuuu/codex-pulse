@@ -13,6 +13,7 @@ enum class Glyph {
     Auto,
     Clock,
     Cloud,
+    TrayIcons,
     Tray,
     Bell,
     Power,
@@ -29,6 +30,15 @@ enum class Glyph {
     Left,
     Right,
     Models,
+    Terminal,
+    Sparkle,
+    Calendar,
+    Pulse,
+    Floating,
+    Pin,
+    Collapse,
+    Expand,
+    Down,
     Minimize,
     Maximize,
     Restore,
@@ -39,7 +49,7 @@ inline void drawGlyph(Gdiplus::Graphics &g, Glyph icon, float x, float y, float 
     auto state = g.Save();
     g.TranslateTransform(x, y);
     g.ScaleTransform(size / 24.f, size / 24.f);
-    Pen p(color, 1.5f);
+    Pen p(color, 1.75f);
     p.SetStartCap(LineCapRound);
     p.SetEndCap(LineCapRound);
     p.SetLineJoin(LineJoinRound);
@@ -48,6 +58,68 @@ inline void drawGlyph(Gdiplus::Graphics &g, Glyph icon, float x, float y, float 
     auto rect = [&](float a, float b, float c, float d) { g.DrawRectangle(&p, a, b, c, d); };
     auto ellipse = [&](float a, float b, float c, float d) { g.DrawEllipse(&p, a, b, c, d); };
     switch (icon) {
+    case Glyph::Terminal:
+        g.DrawArc(&p, 2.f, 4.f, 6.f, 6.f, 180.f, 90.f);
+        g.DrawArc(&p, 16.f, 4.f, 6.f, 6.f, 270.f, 90.f);
+        g.DrawArc(&p, 16.f, 14.f, 6.f, 6.f, 0.f, 90.f);
+        g.DrawArc(&p, 2.f, 14.f, 6.f, 6.f, 90.f, 90.f);
+        line(5, 4, 19, 4);
+        line(5, 20, 19, 20);
+        line(2, 7, 2, 17);
+        line(22, 7, 22, 17);
+        line(7, 9, 10, 12);
+        line(10, 12, 7, 15);
+        line(13, 15, 17, 15);
+        break;
+    case Glyph::Sparkle: {
+        GraphicsPath path;
+        path.AddBezier(10.f, 3.f, 11.5f, 10.f, 12.f, 11.f, 19.f, 12.5f);
+        path.AddBezier(19.f, 12.5f, 12.f, 14.f, 11.5f, 15.f, 10.f, 22.f);
+        path.AddBezier(10.f, 22.f, 8.5f, 15.f, 8.f, 14.f, 1.f, 12.5f);
+        path.AddBezier(1.f, 12.5f, 8.f, 11.f, 8.5f, 10.f, 10.f, 3.f);
+        g.DrawPath(&p, &path);
+        line(19, 2, 19, 8);
+        line(16, 5, 22, 5);
+        break;
+    }
+    case Glyph::Calendar:
+        rect(3, 5, 18, 16);
+        line(3, 10, 21, 10);
+        line(8, 3, 8, 7);
+        line(16, 3, 16, 7);
+        line(8, 15, 12, 15);
+        break;
+    case Glyph::Pulse: {
+        PointF points[] = {{1, 13}, {6, 13}, {10, 4}, {14, 20}, {18, 11}, {23, 11}};
+        g.DrawLines(&p, points, 6);
+        break;
+    }
+    case Glyph::Floating:
+        line(21, 10, 21, 4);
+        line(21, 4, 3, 4);
+        line(3, 4, 3, 18);
+        line(3, 18, 7, 18);
+        rect(10, 13, 12, 7);
+        break;
+    case Glyph::Pin: {
+        PointF points[] = {{5, 3}, {19, 3}, {16, 5}, {16, 11}, {20, 15}, {4, 15}, {8, 11}, {8, 5}};
+        g.DrawPolygon(&p, points, 8);
+        line(12, 15, 12, 22);
+        break;
+    }
+    case Glyph::Collapse:
+    case Glyph::Expand: {
+        float left = icon == Glyph::Collapse ? 4.f : 9.f;
+        line(left, 6, 13 - left, 12);
+        line(left, 18, 13 - left, 12);
+        line(24 - left, 6, 11 + left, 12);
+        line(24 - left, 18, 11 + left, 12);
+        break;
+    }
+    case Glyph::Down:
+        line(6, 9, 12, 15);
+        line(12, 15, 18, 9);
+        break;
     case Glyph::Minimize:
         line(5, 12, 19, 12);
         break;
@@ -137,6 +209,12 @@ inline void drawGlyph(Gdiplus::Graphics &g, Glyph icon, float x, float y, float 
         g.DrawPath(&p, &path);
         break;
     }
+    case Glyph::TrayIcons:
+        rect(2, 5, 20, 14);
+        line(5, 13, 8, 10);
+        line(8, 10, 11, 13);
+        ellipse(14, 10, 4, 4);
+        break;
     case Glyph::Tray:
         line(3, 14, 3, 20);
         line(3, 20, 21, 20);

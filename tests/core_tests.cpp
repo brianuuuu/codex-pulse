@@ -50,6 +50,34 @@ int main() {
         CHECK(q.windows[1].reset == 0);
         CHECK(q.creditBalance == "12.50");
         CHECK(q.hasCredits);
+        CHECK(primaryQuota(q) == &q.windows[0]);
+        CHECK(lowestRemaining(q, WEEK_WINDOW_SECONDS) == &q.windows[1]);
+        CHECK(lowestRemaining(q) == &q.windows[2]);
+        q.windows.push_back({"Studio", 90.2, FIVE_HOUR_WINDOW_SECONDS});
+        CHECK(primaryQuota(q) == &q.windows.back());
+        q.windows[0].used = q.windows.back().used = -1;
+        CHECK(primaryQuota(q) == &q.windows[2]);
+        CHECK(!primaryQuota(Quota{}));
+        QuotaAlerts reminders;
+        Quota limits;
+        limits.windows = {{"short", 90, FIVE_HOUR_WINDOW_SECONDS, 1500},
+                          {"long", 92.5, WEEK_WINDOW_SECONDS, 5000},
+                          {"unknown", -1}, {"stale", 100, 0, 900}};
+        CHECK(reminders.collect(limits, "first", 5, 1000).empty());
+        auto lows = reminders.collect(limits, "first", 10, 1000);
+        CHECK(lows.size() == 2 && lows.front()->name == "long");
+        limits.windows[0].reset = 1501;
+        CHECK(reminders.collect(limits, "first", 10, 1200).empty());
+        limits.windows[0].reset = 3200;
+        CHECK(reminders.collect(limits, "first", 10, 1700).size() == 1);
+        CHECK(reminders.collect(limits, "second", 10, 1800).size() == 2);
+        limits.windows = {{"other", 80}};
+        CHECK(reminders.collect(limits, "second", 20, 1800).size() == 1);
+        CHECK(reminders.collect(limits, "second", 20, 2000).empty());
+        limits.windows.front().used = 30;
+        CHECK(reminders.collect(limits, "second", 20, 2200).empty());
+        limits.windows.front().used = 95;
+        CHECK(reminders.collect(limits, "second", 20, 2300).size() == 1);
         auto bad = parseQuota(parse(
             R"({"rate_limit":{"primary_window":{"used_percent":-1},"secondary_window":{"used_percent":140}},"credits":{"balance":null}})"));
         CHECK(!bad.usable());

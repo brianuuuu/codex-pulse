@@ -57,6 +57,9 @@ jobs:
           for name in ('README.md', 'CHANGELOG.md', 'VALIDATION.md', 'LICENSE',
                        'screenshots/overview-light.png', 'screenshots/overview-dark.png',
                        'screenshots/agy-light.png', 'screenshots/agy-dark.png',
+                       'screenshots/widget-light.png', 'screenshots/widget-dark.png',
+                       'screenshots/widget-compact.png', 'screenshots/widget-both.png',
+                       'screenshots/widget-both-dark.png', 'screenshots/widget-both-compact.png',
                        'screenshots/details.png', 'screenshots/settings.png', 'screenshots/README.txt'):
               files[name] = (root / name).read_bytes()
           sha = lambda data: hashlib.sha256(data).hexdigest()

@@ -13,6 +13,7 @@
 #include <dwmapi.h>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include "core.hpp"
 
@@ -53,11 +54,20 @@ inline fs::path defaultHome() {
     auto p = env(L"CODEX_HOME");
     return p.empty() ? fs::path(env(L"USERPROFILE")) / L".codex" : fs::path(p);
 }
+enum class BarMode { Codex, Agy, Both };
+struct BarSettings {
+    bool visible = false, pinned = true, compact = false;
+    BarMode mode = BarMode::Codex;
+    std::optional<POINT> position;
+};
+constexpr int ALERT_LEVELS[] = {5, 10, 20};
 struct Settings {
     std::wstring home;
     int interval = 120, theme = 0; // 0: system, 1: light, 2: dark
-    bool online = true, tray = true, notify = true;
+    int alertRemaining = 10;
+    bool online = true, tray = true, showTrayIcons = true, notify = true;
     bool autostart = true, autostartInitialized = false;
+    BarSettings bar;
 };
 inline Settings loadSettings() {
     Settings s;
@@ -70,7 +80,21 @@ inline Settings loadSettings() {
         s.theme = 0;
     s.online = boolean(j, "online", true);
     s.tray = boolean(j, "tray", true);
+    s.showTrayIcons = boolean(j, "showTrayIcons", true);
     s.notify = boolean(j, "notify", true);
+    for (int level : ALERT_LEVELS)
+        if (integer(j, "alertRemaining") == level)
+            s.alertRemaining = level;
+    const auto &bar = field(j, "floatingBar");
+    s.bar.visible = boolean(bar, "visible");
+    s.bar.pinned = boolean(bar, "pinned", true);
+    s.bar.compact = boolean(bar, "compact");
+    const auto mode = str(bar, "mode", boolean(bar, "agy") ? "agy" : "codex");
+    s.bar.mode = mode == "both" ? BarMode::Both : mode == "agy" ? BarMode::Agy : BarMode::Codex;
+    // Monitors to the left or above the primary screen have negative coordinates.
+    const double x = number(field(bar, "x"), 1e9), y = number(field(bar, "y"), 1e9);
+    if (std::abs(x) <= 1000000 && std::abs(y) <= 1000000)
+        s.bar.position = POINT{static_cast<LONG>(x), static_cast<LONG>(y)};
     auto startup = j.find("autostart");
     if (startup != j.end() && startup->is_boolean()) {
         s.autostart = startup->get<bool>();
@@ -90,6 +114,15 @@ inline bool saveSettings(const Settings &s) {
         return false;
     json j = {{"home", utf8(s.home)}, {"interval", s.interval}, {"theme", s.theme},
               {"online", s.online},   {"tray", s.tray},         {"notify", s.notify}};
+    j["showTrayIcons"] = s.showTrayIcons;
+    j["alertRemaining"] = s.alertRemaining;
+    auto &bar = j["floatingBar"];
+    bar = {{"visible", s.bar.visible}, {"pinned", s.bar.pinned}, {"compact", s.bar.compact},
+           {"mode", s.bar.mode == BarMode::Both ? "both" : s.bar.mode == BarMode::Agy ? "agy" : "codex"}};
+    if (s.bar.position) {
+        bar["x"] = s.bar.position->x;
+        bar["y"] = s.bar.position->y;
+    }
     if (s.autostartInitialized)
         j["autostart"] = s.autostart;
     f << j.dump(2);
@@ -99,34 +132,43 @@ inline bool saveSettings(const Settings &s) {
     return MoveFileExW(tmp.c_str(), (dir / L"settings.json").c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
-inline bool autostartRegistered() {
+inline constexpr wchar_t RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline std::wstring currentAutostartCommand() {
+    wchar_t executable[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, std::size(executable));
+    if (!length || length >= std::size(executable))
+        return {};
+    return L"\"" + std::wstring(executable, length) + L"\" --tray";
+}
+inline std::wstring savedAutostartCommand() {
     wchar_t command[32768]{};
     DWORD size = sizeof command;
-    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                        L"CodexPulse", RRF_RT_REG_SZ, nullptr, command, &size) == ERROR_SUCCESS &&
-           command[0] != L'\0';
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"CodexPulse", RRF_RT_REG_SZ, nullptr, command, &size)
+        != ERROR_SUCCESS)
+        return {};
+    return command;
+}
+inline bool autostartRegistered() {
+    const auto saved = savedAutostartCommand();
+    return !saved.empty() && _wcsicmp(saved.c_str(), currentAutostartCommand().c_str()) == 0;
 }
 inline LSTATUS setAutostartEnabled(bool enabled) {
-    constexpr auto path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     HKEY key = nullptr;
-    LSTATUS result = enabled ? RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+    LSTATUS result = enabled ? RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
                                                &key, nullptr)
-                             : RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE, &key);
+                             : RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &key);
     if (!enabled && result == ERROR_FILE_NOT_FOUND)
         return ERROR_SUCCESS;
     if (result != ERROR_SUCCESS)
         return result;
     if (enabled) {
-        wchar_t executable[32768]{};
-        DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
-        if (!length || length >= 32768)
-            result = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
-        else {
-            std::wstring command = L"\"" + std::wstring(executable, length) + L"\" --tray";
+        const auto command = currentAutostartCommand();
+        if (command.empty())
+            result = ERROR_BAD_PATHNAME;
+        else
             result =
                 RegSetValueExW(key, L"CodexPulse", 0, REG_SZ, reinterpret_cast<const BYTE *>(command.c_str()),
                                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
-        }
     } else {
         result = RegDeleteValueW(key, L"CodexPulse");
         if (result == ERROR_FILE_NOT_FOUND)
@@ -135,9 +177,22 @@ inline LSTATUS setAutostartEnabled(bool enabled) {
     RegCloseKey(key);
     return result;
 }
-inline LSTATUS applyDefaultAutostart(Settings &s) {
-    if (s.autostartInitialized)
-        return ERROR_SUCCESS;
+inline LSTATUS syncAutostart(Settings &s) {
+    if (s.autostartInitialized) {
+        // Only migrate the exact command format written by previous releases. Do not recreate a
+        // removed value, undo an opt-out, or replace a custom launcher with different arguments.
+        if (!s.autostart)
+            return ERROR_SUCCESS;
+        const auto saved = savedAutostartCommand();
+        const auto end = saved.find(L'"', 1);
+        if (end == std::wstring::npos || saved.front() != L'"' || saved.substr(end) != L"\" --tray" ||
+            _wcsicmp(saved.c_str(), currentAutostartCommand().c_str()) == 0)
+            return ERROR_SUCCESS;
+        const fs::path oldExe(saved.substr(1, end - 1));
+        if (!oldExe.is_absolute() || _wcsicmp(oldExe.filename().c_str(), L"CodexPulse.exe") != 0)
+            return ERROR_SUCCESS;
+        return setAutostartEnabled(true);
+    }
     const auto result = setAutostartEnabled(s.autostart);
     s.autostart = autostartRegistered();
     s.autostartInitialized = true;
@@ -462,7 +517,7 @@ inline std::wstring windowName(const Window &w) {
     if (w.name == "主要额度" || w.name == "周期额度") {
         if (w.seconds == FIVE_HOUR_WINDOW_SECONDS)
             return L"5 小时额度";
-        if (w.seconds == 604800)
+        if (w.seconds == WEEK_WINDOW_SECONDS)
             return L"每周额度";
         if (w.seconds > 0)
             return std::to_wstring(w.seconds / 60) + L" 分钟额度";

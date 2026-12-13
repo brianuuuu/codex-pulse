@@ -97,7 +97,19 @@ int main() {
     }
     settings = loadSettings();
     CHECK(settings.autostart && !settings.autostartInitialized && settings.theme == 2);
-    CHECK(applyDefaultAutostart(settings) == ERROR_SUCCESS);
+    CHECK(settings.tray && settings.showTrayIcons);
+    CHECK(!settings.bar.visible && settings.bar.pinned && !settings.bar.compact && settings.bar.mode == BarMode::Codex &&
+          !settings.bar.position);
+    {
+        std::ofstream f(configDir() / L"settings.json");
+        f << R"({"floatingBar":{"agy":true}})";
+    }
+    CHECK(loadSettings().bar.mode == BarMode::Agy);
+    CHECK(settings.notify && settings.alertRemaining == 10);
+    settings.alertRemaining = 20;
+    settings.showTrayIcons = false;
+    settings.bar = {true, false, true, BarMode::Both, POINT{-1644, 225}};
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS);
     CHECK(settings.autostart && settings.autostartInitialized && autostartRegistered());
     wchar_t startup[32768]{}, self[32768]{};
     DWORD length = sizeof startup;
@@ -105,24 +117,51 @@ int main() {
                        RRF_RT_REG_SZ, nullptr, startup, &length) == ERROR_SUCCESS);
     GetModuleFileNameW(nullptr, self, 32768);
     CHECK(std::wstring(startup) == L"\"" + std::wstring(self) + L"\" --tray");
+    auto writeStartup = [](const std::wstring &value) {
+        return RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"CodexPulse", REG_SZ, value.c_str(),
+                               static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    };
+    const std::wstring stale = L"\"C:\\Old Version\\CodexPulse.exe\" --tray";
+    CHECK(writeStartup(stale) && !autostartRegistered());
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && savedAutostartCommand() == startup);
+    CHECK(autostartRegistered());
+    const std::wstring custom = L"\"C:\\Other\\CodexPulse.exe\" --widget=both";
+    CHECK(writeStartup(custom) && !autostartRegistered());
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && savedAutostartCommand() == custom);
+    CHECK(writeStartup(stale));
+    settings.autostart = false;
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && savedAutostartCommand() == stale);
+    settings.autostart = true;
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && autostartRegistered());
     CHECK(saveSettings(settings));
     settings = loadSettings();
     CHECK(settings.autostart && settings.autostartInitialized && settings.theme == 2 &&
           settings.interval == 300);
+    CHECK(settings.bar.visible && !settings.bar.pinned && settings.bar.compact && settings.bar.mode == BarMode::Both);
+    CHECK(settings.alertRemaining == 20);
+    CHECK(!settings.showTrayIcons && settings.tray);
+    settings.showTrayIcons = true;
+    settings.tray = false;
+    CHECK(settings.bar.position && settings.bar.position->x == -1644 && settings.bar.position->y == 225);
+    settings.bar.position.reset();
+    settings.bar.mode = BarMode::Agy;
     CHECK(setAutostartEnabled(false) == ERROR_SUCCESS);
     CHECK(!autostartRegistered());
     settings.autostart = false;
     CHECK(saveSettings(settings));
     settings = loadSettings();
     CHECK(!settings.autostart && settings.autostartInitialized);
-    CHECK(applyDefaultAutostart(settings) == ERROR_SUCCESS && !autostartRegistered());
+    CHECK(!settings.bar.position);
+    CHECK(settings.bar.mode == BarMode::Agy);
+    CHECK(settings.showTrayIcons && !settings.tray);
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && !autostartRegistered());
     CHECK(setAutostartEnabled(false) == ERROR_SUCCESS); // repeated disable is harmless
     CHECK(setAutostartEnabled(true) == ERROR_SUCCESS && autostartRegistered());
     settings.autostart = true;
     CHECK(saveSettings(settings));
     CHECK(setAutostartEnabled(false) == ERROR_SUCCESS); // external removal must not be undone on launch
     settings = loadSettings();
-    CHECK(applyDefaultAutostart(settings) == ERROR_SUCCESS && !autostartRegistered());
+    CHECK(syncAutostart(settings) == ERROR_SUCCESS && savedAutostartCommand().empty());
     std::cout << "PASS: " << checks << " Windows platform checks\n";
     return 0;
 }
