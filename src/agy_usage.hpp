@@ -163,11 +163,15 @@ struct Pipe {
     }
 };
 inline std::wstring probeEnvironment() {
-    constexpr wchar_t key[] = L"AGY_CLI_NONINTERACTIVE_HEADLESS=";
-    std::vector<std::wstring> entries{std::wstring(key) + L"1"};
+    // The updater launches its own console independently of CREATE_NO_WINDOW. Disable
+    // it only for this read-only probe. AGY expects the literal "true", not "1".
+    constexpr wchar_t headless[] = L"AGY_CLI_NONINTERACTIVE_HEADLESS=";
+    constexpr wchar_t noUpdate[] = L"AGY_CLI_DISABLE_AUTO_UPDATE=";
+    std::vector<std::wstring> entries{std::wstring(headless) + L"1", std::wstring(noUpdate) + L"true"};
     if (auto vars = GetEnvironmentStringsW()) {
         for (const wchar_t *p = vars; *p; p += std::wcslen(p) + 1)
-            if (_wcsnicmp(p, key, std::size(key) - 1) != 0)
+            if (_wcsnicmp(p, headless, std::size(headless) - 1) != 0 &&
+                _wcsnicmp(p, noUpdate, std::size(noUpdate) - 1) != 0)
                 entries.emplace_back(p);
         FreeEnvironmentStringsW(vars);
     }
@@ -192,7 +196,8 @@ inline AgyResult fetchAgyUsage(const fs::path &exe, const std::atomic<bool> &can
         return {{}, L"无法打开 AGY 命令的输出"};
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
-    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
     startup.hStdInput = input.value;
     startup.hStdOutput = output.output.value;
     startup.hStdError = errors.output.value;

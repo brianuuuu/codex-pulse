@@ -10,7 +10,7 @@ using namespace pulse::ui;
 using namespace Gdiplus;
 namespace {
 constexpr wchar_t CLASS_NAME[] = L"CodexPulse.Window.1";
-constexpr wchar_t APP_VERSION[] = L"1.1.2";
+constexpr wchar_t APP_VERSION[] = L"1.1.3";
 constexpr UINT MSG_TRAY = WM_APP + 1, MSG_READY = WM_APP + 2, MSG_LAYOUT = WM_APP + 4, MSG_AGY_READY = WM_APP + 5;
 constexpr UINT MSG_SHOW_BAR = WM_APP + 6;
 constexpr UINT CODEX_TRAY_ID = 1, AGY_TRAY_ID = 2;

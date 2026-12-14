@@ -1,4 +1,4 @@
-#include "../src/platform.hpp"
+#include "../src/agy_usage.hpp"
 #include <iostream>
 using namespace pulse;
 int checks = 0;
@@ -10,7 +10,33 @@ int checks = 0;
             return 1;                                                                                        \
         }                                                                                                    \
     } while (0)
-int main() {
+// Stand in for the CLI to verify the actual Windows process launch without an account or network.
+static int simulateAgy(int argc, char **argv) {
+    if (argc != 5 || std::string(argv[1]) != "-p" || std::string(argv[2]) != "/usage" ||
+        std::string(argv[3]) != "--output-format" || std::string(argv[4]) != "json")
+        return 2;
+    STARTUPINFOW startup{};
+    GetStartupInfoW(&startup);
+    if (!(startup.dwFlags & STARTF_USESHOWWINDOW) || startup.wShowWindow != SW_HIDE ||
+        IsWindowVisible(GetConsoleWindow()))
+        return 3;
+    if (env(L"AGY_CLI_NONINTERACTIVE_HEADLESS") != L"1" || env(L"AGY_CLI_DISABLE_AUTO_UPDATE") != L"true")
+        return 4;
+    std::cout << R"({"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}]}}})";
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc > 1)
+        return simulateAgy(argc, argv);
+    wchar_t self[32768]{};
+    CHECK(GetModuleFileNameW(nullptr, self, std::size(self)));
+    CHECK(SetEnvironmentVariableW(L"agy_cli_disable_auto_update", L"false"));
+    CHECK(SetEnvironmentVariableW(L"AGY_CLI_NONINTERACTIVE_HEADLESS", L"0"));
+    const std::atomic<bool> cancel{false};
+    const auto probe = fetchAgyUsage(self, cancel);
+    CHECK(probe.error.empty() && probe.quota.usable());
+    CHECK(probe.quota.windows.size() == 1 && probe.quota.windows.front().used == 25);
+    CHECK(env(L"AGY_CLI_DISABLE_AUTO_UPDATE") == L"false" && env(L"AGY_CLI_NONINTERACTIVE_HEADLESS") == L"0");
     CHECK(utf8(wide("中文路径 / Codex")) == "中文路径 / Codex");
     CHECK(sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     CHECK(b64decode("SGVsbG8_") == "Hello?");
@@ -111,11 +137,10 @@ int main() {
     settings.bar = {true, false, true, BarMode::Both, POINT{-1644, 225}};
     CHECK(syncAutostart(settings) == ERROR_SUCCESS);
     CHECK(settings.autostart && settings.autostartInitialized && autostartRegistered());
-    wchar_t startup[32768]{}, self[32768]{};
+    wchar_t startup[32768]{};
     DWORD length = sizeof startup;
     CHECK(RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"CodexPulse",
                        RRF_RT_REG_SZ, nullptr, startup, &length) == ERROR_SUCCESS);
-    GetModuleFileNameW(nullptr, self, 32768);
     CHECK(std::wstring(startup) == L"\"" + std::wstring(self) + L"\" --tray");
     auto writeStartup = [](const std::wstring &value) {
         return RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"CodexPulse", REG_SZ, value.c_str(),
